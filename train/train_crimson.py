@@ -1064,7 +1064,10 @@ def main():
                         ema_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
                     else:
                         for k, v in model.state_dict().items():
-                            ema_state[k].mul_(ema_decay).add_(v.detach(), alpha=1.0 - ema_decay)
+                            if v.is_floating_point():
+                                ema_state[k].mul_(ema_decay).add_(v.detach(), alpha=1.0 - ema_decay)
+                            else:
+                                ema_state[k].copy_(v.detach())
 
             if args.eval_every > 0 and (global_step % args.eval_every) == 0:
                 maybe_eval_and_record(f"step {global_step:4d}/{total_steps} (ep {ep})", ep_val / nb)
