@@ -844,7 +844,7 @@ fn alphabeta(
         if depth >= 5i32 && beta > -SCORE_MATE_IN_MAX && beta < SCORE_MATE_IN_MAX {
             let pc_beta = beta + 200i32 - (if improving { 35i32 } else { 0i32 })
             let pc_depth = depth - 4i32
-            if !(ttp.hit && ttp.depth >= pc_depth && ttp.score < pc_beta) {
+            if !(ttp.hit && ttp.depth >= pc_depth && ttp.bound != TT_LOWER && ttp.score < pc_beta) {
                 gen_legal_moves(b, att, true, mut w.move_lists[ply])
                 let pc_n = w.move_lists[ply].len
                 for pi in 0..pc_n {
@@ -1056,7 +1056,7 @@ fn alphabeta(
             extension = 1i32
         }
 
-        let is_good_cap = !is_quiet && (is_promo || see_ge(b, m, 0i32, att))
+        let is_good_cap = !is_quiet && (is_promo || (if i > 1u64 || !has_tt_first { w.move_lists[ply].scores[i - 1u64] >= 10000000i32 } else { see_ge(b, m, 0i32, att) }))
         let mover_side = b.side
         let mover_ksq = b.king_sq[mover_side.to_u64()]
         let nodes_before = w.nodes

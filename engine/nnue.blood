@@ -65,14 +65,14 @@ pub struct CrimsonNet {
     pub deep_val_w: Vec<i16>,    // 8 * l2_dim (or 8*64 for v5), scaled by 256
     pub vol_w: Vec<i16>,         // l2_dim (scaled by 256)
     pub vol_b: i32,              // scaled by 32640 (or 32512 for v5)
-    pub pol_from_w: Vec<i8>,     // l2_dim * 64 (scale 16)
-    pub pol_from_b: Vec<i16>,    // 64 (scale 16)
-    pub pol_to_w: Vec<i8>,       // l2_dim * 64 (scale 16)
-    pub pol_to_b: Vec<i16>,      // 64 (scale 16)
-    pub pol_u_w: Vec<i8>,        // v8: 16 * 256 (4 ranks * 64 from squares, scale 16)
-    pub pol_u_b: Vec<i16>,       // v8: 256 (scale 16)
-    pub pol_v_w: Vec<i8>,        // v8: 16 * 256 (4 ranks * 64 to squares, scale 16)
-    pub pol_v_b: Vec<i16>,       // v8: 256 (scale 16)
+    pub pol_from_w: Vec<i32>,    // l2_dim * 64 (pre-widened for i32x8 SIMD!)
+    pub pol_from_b: Vec<i32>,    // 64 (pre-shifted << 7 for i32x8 SIMD!)
+    pub pol_to_w: Vec<i32>,      // l2_dim * 64
+    pub pol_to_b: Vec<i32>,      // 64
+    pub pol_u_w: Vec<i32>,       // v8/v9: 16 * 256 (4 ranks * 64 from squares)
+    pub pol_u_b: Vec<i32>,       // v8/v9: 256
+    pub pol_v_w: Vec<i32>,       // v8/v9: 16 * 256 (4 ranks * 64 to squares)
+    pub pol_v_b: Vec<i32>,       // v8/v9: 256
 }
 
 pub fn CrimsonNet.empty() -> CrimsonNet {
@@ -96,14 +96,14 @@ pub fn CrimsonNet.empty() -> CrimsonNet {
         deep_val_w: Vec.new<i16>(),
         vol_w: Vec.new<i16>(),
         vol_b: 0i32,
-        pol_from_w: Vec.new<i8>(),
-        pol_from_b: Vec.new<i16>(),
-        pol_to_w: Vec.new<i8>(),
-        pol_to_b: Vec.new<i16>(),
-        pol_u_w: Vec.new<i8>(),
-        pol_u_b: Vec.new<i16>(),
-        pol_v_w: Vec.new<i8>(),
-        pol_v_b: Vec.new<i16>(),
+        pol_from_w: Vec.new<i32>(),
+        pol_from_b: Vec.new<i32>(),
+        pol_to_w: Vec.new<i32>(),
+        pol_to_b: Vec.new<i32>(),
+        pol_u_w: Vec.new<i32>(),
+        pol_u_b: Vec.new<i32>(),
+        pol_v_w: Vec.new<i32>(),
+        pol_v_b: Vec.new<i32>(),
     }
 }
 
@@ -262,47 +262,47 @@ pub fn CrimsonNet.load(path: str) -> CrimsonNet needs { std.sys.Fs } {
     let vol_b = read_i32_le(d, pos)
     pos += 4u64
 
-    let pol_from_w = Vec.with_capacity<i8>(l2_dim * 64u64)
+    let pol_from_w = Vec.with_capacity<i32>(l2_dim * 64u64)
     for _ in 0..(l2_dim * 64u64) {
-        pol_from_w.push(d[pos].to_i8())
+        pol_from_w.push(d[pos].to_i8().to_i32())
         pos += 1u64
     }
-    let pol_from_b = Vec.with_capacity<i16>(64u64)
+    let pol_from_b = Vec.with_capacity<i32>(64u64)
     for _ in 0..64u64 {
-        pol_from_b.push(read_i16_le(d, pos))
+        pol_from_b.push(read_i16_le(d, pos).to_i32() << 7i32)
         pos += 2u64
     }
 
-    let pol_to_w = Vec.with_capacity<i8>(l2_dim * 64u64)
+    let pol_to_w = Vec.with_capacity<i32>(l2_dim * 64u64)
     for _ in 0..(l2_dim * 64u64) {
-        pol_to_w.push(d[pos].to_i8())
+        pol_to_w.push(d[pos].to_i8().to_i32())
         pos += 1u64
     }
-    let pol_to_b = Vec.with_capacity<i16>(64u64)
+    let pol_to_b = Vec.with_capacity<i32>(64u64)
     for _ in 0..64u64 {
-        pol_to_b.push(read_i16_le(d, pos))
+        pol_to_b.push(read_i16_le(d, pos).to_i32() << 7i32)
         pos += 2u64
     }
 
-    let pol_u_w = Vec.with_capacity<i8>(if has_r4 { l2_dim * 256u64 } else { 0u64 })
-    let pol_u_b = Vec.with_capacity<i16>(if has_r4 { 256u64 } else { 0u64 })
-    let pol_v_w = Vec.with_capacity<i8>(if has_r4 { l2_dim * 256u64 } else { 0u64 })
-    let pol_v_b = Vec.with_capacity<i16>(if has_r4 { 256u64 } else { 0u64 })
+    let pol_u_w = Vec.with_capacity<i32>(if has_r4 { l2_dim * 256u64 } else { 0u64 })
+    let pol_u_b = Vec.with_capacity<i32>(if has_r4 { 256u64 } else { 0u64 })
+    let pol_v_w = Vec.with_capacity<i32>(if has_r4 { l2_dim * 256u64 } else { 0u64 })
+    let pol_v_b = Vec.with_capacity<i32>(if has_r4 { 256u64 } else { 0u64 })
     if has_r4 {
         for _ in 0..(l2_dim * 256u64) {
-            pol_u_w.push(d[pos].to_i8())
+            pol_u_w.push(d[pos].to_i8().to_i32())
             pos += 1u64
         }
         for _ in 0..256u64 {
-            pol_u_b.push(read_i16_le(d, pos))
+            pol_u_b.push(read_i16_le(d, pos).to_i32() << 7i32)
             pos += 2u64
         }
         for _ in 0..(l2_dim * 256u64) {
-            pol_v_w.push(d[pos].to_i8())
+            pol_v_w.push(d[pos].to_i8().to_i32())
             pos += 1u64
         }
         for _ in 0..256u64 {
-            pol_v_b.push(read_i16_le(d, pos))
+            pol_v_b.push(read_i16_le(d, pos).to_i32() << 7i32)
             pos += 2u64
         }
     }
@@ -1541,26 +1541,40 @@ pub fn nnue_compute_policy(
     let dim = net.l2_dim
     let scale_f: f32 = if net.version == 5u32 { 127.0f32 } else { 127.5f32 }
 
+    let acts: [i32; 32] = [0i32; 32]
+    for j in 0..dim {
+        acts[j] = (z2_norm[j] * scale_f).to_i32()
+    }
+
     let uf: [i32; 64] = [0i32; 64]
     let vt: [i32; 64] = [0i32; 64]
-    for sq in 0..64u64 {
-        uf[sq] = pfb[sq].to_i32() << 7i32
-        vt[sq] = ptb[sq].to_i32() << 7i32
+    let sq: u64 = 0u64
+    while sq < 64u64 {
+        std.simd.i32x8.store_slice(std.simd.i32x8.load_slice(pfb, sq), mut uf, sq)
+        std.simd.i32x8.store_slice(std.simd.i32x8.load_slice(ptb, sq), mut vt, sq)
+        sq += 8u64
     }
 
     for j in 0..dim {
-        let a = (z2_norm[j] * scale_f).to_i32()
+        let a = acts[j]
         if a <= 0i32 { continue }
+        let va = std.simd.i32x8.splat(a)
         let row = j * 64u64
-        for sq in 0..64u64 {
-            uf[sq] += a * pfw[row + sq].to_i32()
-            vt[sq] += a * ptw[row + sq].to_i32()
+        let k: u64 = 0u64
+        while k < 64u64 {
+            let cur_u = std.simd.i32x8.load_slice(uf, k)
+            let cur_v = std.simd.i32x8.load_slice(vt, k)
+            let wu = std.simd.i32x8.load_slice(pfw, row + k)
+            let wv = std.simd.i32x8.load_slice(ptw, row + k)
+            std.simd.i32x8.store_slice(std.simd.i32x8.wrapping_add(cur_u, va * wu), mut uf, k)
+            std.simd.i32x8.store_slice(std.simd.i32x8.wrapping_add(cur_v, va * wv), mut vt, k)
+            k += 8u64
         }
     }
 
-    for sq in 0..64u64 {
-        out_from[sq] = (uf[sq] >> 7i32).to_i16()
-        out_to[sq] = (vt[sq] >> 7i32).to_i16()
+    for s in 0..64u64 {
+        out_from[s] = (uf[s] >> 7i32).to_i16()
+        out_to[s] = (vt[s] >> 7i32).to_i16()
     }
 
     if net.has_pol_r4 {
@@ -1570,17 +1584,26 @@ pub fn nnue_compute_policy(
         let pvw = net.pol_v_w.view_of()
         let u4: [i32; 256] = [0i32; 256]
         let v4: [i32; 256] = [0i32; 256]
-        for k in 0..256u64 {
-            u4[k] = pub_b[k].to_i32() << 7i32
-            v4[k] = pvb_b[k].to_i32() << 7i32
+        let c: u64 = 0u64
+        while c < 256u64 {
+            std.simd.i32x8.store_slice(std.simd.i32x8.load_slice(pub_b, c), mut u4, c)
+            std.simd.i32x8.store_slice(std.simd.i32x8.load_slice(pvb_b, c), mut v4, c)
+            c += 8u64
         }
         for j in 0..dim {
-            let a = (z2_norm[j] * scale_f).to_i32()
+            let a = acts[j]
             if a <= 0i32 { continue }
+            let va = std.simd.i32x8.splat(a)
             let row = j * 256u64
-            for k in 0..256u64 {
-                u4[k] += a * puw[row + k].to_i32()
-                v4[k] += a * pvw[row + k].to_i32()
+            let k: u64 = 0u64
+            while k < 256u64 {
+                let cur_u = std.simd.i32x8.load_slice(u4, k)
+                let cur_v = std.simd.i32x8.load_slice(v4, k)
+                let wu = std.simd.i32x8.load_slice(puw, row + k)
+                let wv = std.simd.i32x8.load_slice(pvw, row + k)
+                std.simd.i32x8.store_slice(std.simd.i32x8.wrapping_add(cur_u, va * wu), mut u4, k)
+                std.simd.i32x8.store_slice(std.simd.i32x8.wrapping_add(cur_v, va * wv), mut v4, k)
+                k += 8u64
             }
         }
         for k in 0..256u64 {
@@ -1619,14 +1642,14 @@ test "incremental accumulator matches full refresh bit-for-bit" {
         deep_val_w: Vec.filled<i16>(NN_OUT_BUCKETS * NN_L2, 0i16),
         vol_w: Vec.filled<i16>(NN_L2, 0i16),
         vol_b: 0i32,
-        pol_from_w: Vec.filled<i8>(NN_L2 * 64u64, 0i8),
-        pol_from_b: Vec.filled<i16>(64u64, 0i16),
-        pol_to_w: Vec.filled<i8>(NN_L2 * 64u64, 0i8),
-        pol_to_b: Vec.filled<i16>(64u64, 0i16),
-        pol_u_w: Vec.new<i8>(),
-        pol_u_b: Vec.new<i16>(),
-        pol_v_w: Vec.new<i8>(),
-        pol_v_b: Vec.new<i16>(),
+        pol_from_w: Vec.filled<i32>(NN_L2 * 64u64, 0i32),
+        pol_from_b: Vec.filled<i32>(64u64, 0i32),
+        pol_to_w: Vec.filled<i32>(NN_L2 * 64u64, 0i32),
+        pol_to_b: Vec.filled<i32>(64u64, 0i32),
+        pol_u_w: Vec.new<i32>(),
+        pol_u_b: Vec.new<i32>(),
+        pol_v_w: Vec.new<i32>(),
+        pol_v_b: Vec.new<i32>(),
     }
 
     let b = Board.from_fen("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1", z)

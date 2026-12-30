@@ -786,6 +786,8 @@ def main():
     ap.add_argument("--ft-buckets", type=int, choices=[8, 16, 32], default=16)
     ap.add_argument("--ft-out", type=int, choices=[512, 768], default=512)
     ap.add_argument("--phase-wdl", action="store_true", help="Use phase-adaptive WDL blend (higher game outcome weight in endgame)")
+    ap.add_argument("--phase-wdl-shift", type=float, default=0.0, help="Additive shift to phase WDL search-trust lambdas (e.g. +0.08 for Stage-2 high-depth polish)")
+    ap.add_argument("--ema-start-frac", type=float, default=0.45, help="Fraction of steps before EMA averaging starts")
     ap.add_argument("--ckpt-out", default="")
     ap.add_argument("--resume", default="")
     ap.add_argument("--epochs", type=float, default=1.5)
@@ -941,7 +943,7 @@ def main():
     steps_per_epoch = max(1, train_n // B)
     total_steps = max(1, int(round(args.epochs * steps_per_epoch)))
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=total_steps, eta_min=args.lr_min)
-    ema_start = int(total_steps * 0.45)
+    ema_start = int(total_steps * args.ema_start_frac)
     ema_state = None
     ema_decay = args.ema_decay
 
@@ -952,7 +954,10 @@ def main():
         # Normalize BCE to match MSE scale (~0.18 factor) + sharp decisive gradients
         return ((0.18 * bce + 0.50 * mse) * val_weight).mean()
 
-    phase_lambdas = torch.tensor([0.36, 0.42, 0.48, 0.54, 0.58, 0.62, 0.66, 0.70], device=device)
+    phase_lambdas = torch.clamp(
+        torch.tensor([0.36, 0.42, 0.48, 0.54, 0.58, 0.62, 0.66, 0.70], device=device) + args.phase_wdl_shift,
+        0.15, 0.90,
+    )
 
     def compute_losses(batch):
         stm, ntm, ten, bkt, scp, wdl, vol, pf, pt, qt = batch
