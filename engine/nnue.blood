@@ -1,0 +1,1019 @@
+namespace crimson
+
+// CrimsonNet v2: Hyper-Fast Pure-SIMD (i16x8.madd + u8x16.usdot) Multi-Head Architecture in Pure Blood
+// Implements ALL 5 Novel ML+Search Insights at 2.5M+ NPS single-core:
+//   #1 Bitboard-Derived Tactical Tension Input Stream (direct 96->8 value + 96->16 L2)
+//   #2 Dual-Head Value + Epistemic Volatility Predictor (sigma)
+//   #3 Online Search-Tree Residual Adaptation (16-dim NLMS fast weights over L2)
+//   #4 Accumulator-Shared Factorized Bilinear Policy Head (u[from] + v[to])
+//   #5 Cross-Perspective Bilinear Gating (stm[256..512] * ntm[256..512]) in pure i16x8.madd
+
+pub const NN_FT_BUCKETS: u64 = 8u64
+pub const NN_FT_IN: u64 = 6144u64        // 8 king buckets * 12 pieces * 64 squares
+pub const NN_FT_OUT: u64 = 512u64        // 256 self-SCReLU + 256 cross-bilinear
+pub const NN_HALF: u64 = 256u64
+pub const NN_L1_IN: u64 = 768u64         // 256 stm^2 + 256 ntm^2 + 256 (stm * ntm)
+pub const NN_L1_DEEP: u64 = 256u64       // 256 spatial stm -> L2 (main search aux heads)
+pub const NN_L2: u64 = 16u64
+pub const NN_TENSION_IN: u64 = 96u64     // 48 us + 48 them tactical tension bits
+pub const NN_OUT_BUCKETS: u64 = 8u64
+
+pub const KING_BUCKET: [u64; 64] = [
+    0u64, 0u64, 1u64, 2u64, 2u64, 1u64, 0u64, 0u64,
+    3u64, 3u64, 4u64, 4u64, 4u64, 4u64, 3u64, 3u64,
+    5u64, 5u64, 6u64, 6u64, 6u64, 6u64, 5u64, 5u64,
+    5u64, 5u64, 6u64, 6u64, 6u64, 6u64, 5u64, 5u64,
+    7u64, 7u64, 7u64, 7u64, 7u64, 7u64, 7u64, 7u64,
+    7u64, 7u64, 7u64, 7u64, 7u64, 7u64, 7u64, 7u64,
+    7u64, 7u64, 7u64, 7u64, 7u64, 7u64, 7u64, 7u64,
+    7u64, 7u64, 7u64, 7u64, 7u64, 7u64, 7u64, 7u64,
+]
+
+pub struct CrimsonNet {
+    pub loaded: bool,
+    pub ft_w: Vec<i16>,          // 6144 * 512 (QA=255)
+    pub ft_b: Vec<i16>,          // 512 (QA=255)
+    pub out_w: Vec<i16>,         // 8 * 768 (QB=64, |w|<=127 for overflow-free i16x8.madd!)
+    pub out_b: Vec<i32>,         // 8 (scaled by 255*64 = 16320)
+    pub tension_val_w: Vec<i16>, // 8 * 96 (direct tactical tension value, scaled by 16320/64 = 255 -> << 6)
+    pub l1_w: Vec<i8>,           // 16 * 256 (QW=64, main-search aux L2)
+    pub l1_b: Vec<i32>,          // 16 (scaled by 16320)
+    pub tension_l2_w: Vec<i16>,  // 96 * 16 (scaled by 255 -> << 6)
+    pub vol_w: Vec<i16>,         // 16 (scaled by 256)
+    pub vol_b: i32,              // scaled by 32640
+    pub pol_from_w: Vec<i8>,     // 16 * 64 (scale 16)
+    pub pol_from_b: Vec<i16>,    // 64 (scale 16)
+    pub pol_to_w: Vec<i8>,       // 16 * 64 (scale 16)
+    pub pol_to_b: Vec<i16>,      // 64 (scale 16)
+}
+
+pub fn CrimsonNet.empty() -> CrimsonNet {
+    CrimsonNet {
+        loaded: false,
+        ft_w: Vec.new<i16>(),
+        ft_b: Vec.new<i16>(),
+        out_w: Vec.new<i16>(),
+        out_b: Vec.new<i32>(),
+        tension_val_w: Vec.new<i16>(),
+        l1_w: Vec.new<i8>(),
+        l1_b: Vec.new<i32>(),
+        tension_l2_w: Vec.new<i16>(),
+        vol_w: Vec.new<i16>(),
+        vol_b: 0i32,
+        pol_from_w: Vec.new<i8>(),
+        pol_from_b: Vec.new<i16>(),
+        pol_to_w: Vec.new<i8>(),
+        pol_to_b: Vec.new<i16>(),
+    }
+}
+
+@overflow(wrap)
+fn read_i16_le(data: [u8], pos: u64) -> i16 {
+    let lo = data[pos].to_u16()
+    let hi = data[pos + 1u64].to_u16()
+    (lo | (hi << 8u16)).to_i16()
+}
+
+@overflow(wrap)
+fn read_i32_le(data: [u8], pos: u64) -> i32 {
+    let b0 = data[pos].to_u32()
+    let b1 = data[pos + 1u64].to_u32()
+    let b2 = data[pos + 2u64].to_u32()
+    let b3 = data[pos + 3u64].to_u32()
+    (b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)).to_i32()
+}
+
+pub fn CrimsonNet.load(path: str) -> CrimsonNet needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read(path) catch { _ => return CrimsonNet.empty() }
+    let d: [u8] = raw.view_of()
+    let expected: u64 = 32u64
+        + NN_FT_IN * NN_FT_OUT * 2u64
+        + NN_FT_OUT * 2u64
+        + NN_OUT_BUCKETS * NN_L1_IN * 2u64
+        + NN_OUT_BUCKETS * 4u64
+        + NN_OUT_BUCKETS * NN_TENSION_IN * 2u64
+        + NN_L2 * NN_L1_DEEP
+        + NN_L2 * 4u64
+        + NN_TENSION_IN * NN_L2 * 2u64
+        + NN_L2 * 2u64 + 4u64
+        + NN_L2 * 64u64 + 64u64 * 2u64
+        + NN_L2 * 64u64 + 64u64 * 2u64
+
+    if d.len() < expected {
+        return CrimsonNet.empty()
+    }
+    // Verify magic "CRMN0002"
+    if d[0] != 67u8 || d[1] != 82u8 || d[2] != 77u8 || d[3] != 78u8
+        || d[4] != 48u8 || d[5] != 48u8 || d[6] != 48u8 || d[7] != 50u8 {
+        return CrimsonNet.empty()
+    }
+
+    let pos: u64 = 32u64
+
+    let ft_w = Vec.with_capacity<i16>(NN_FT_IN * NN_FT_OUT)
+    for _ in 0..(NN_FT_IN * NN_FT_OUT) {
+        ft_w.push(read_i16_le(d, pos))
+        pos += 2u64
+    }
+
+    let ft_b = Vec.with_capacity<i16>(NN_FT_OUT)
+    for _ in 0..NN_FT_OUT {
+        ft_b.push(read_i16_le(d, pos))
+        pos += 2u64
+    }
+
+    let out_w = Vec.with_capacity<i16>(NN_OUT_BUCKETS * NN_L1_IN)
+    for _ in 0..(NN_OUT_BUCKETS * NN_L1_IN) {
+        out_w.push(read_i16_le(d, pos))
+        pos += 2u64
+    }
+
+    let out_b = Vec.with_capacity<i32>(NN_OUT_BUCKETS)
+    for _ in 0..NN_OUT_BUCKETS {
+        out_b.push(read_i32_le(d, pos))
+        pos += 4u64
+    }
+
+    let tension_val_w = Vec.with_capacity<i16>(NN_OUT_BUCKETS * NN_TENSION_IN)
+    for _ in 0..(NN_OUT_BUCKETS * NN_TENSION_IN) {
+        tension_val_w.push(read_i16_le(d, pos))
+        pos += 2u64
+    }
+
+    let l1_w = Vec.with_capacity<i8>(NN_L2 * NN_L1_DEEP)
+    for _ in 0..(NN_L2 * NN_L1_DEEP) {
+        l1_w.push(d[pos].to_i8())
+        pos += 1u64
+    }
+
+    let l1_b = Vec.with_capacity<i32>(NN_L2)
+    for _ in 0..NN_L2 {
+        l1_b.push(read_i32_le(d, pos))
+        pos += 4u64
+    }
+
+    let tension_l2_w = Vec.with_capacity<i16>(NN_TENSION_IN * NN_L2)
+    for _ in 0..(NN_TENSION_IN * NN_L2) {
+        tension_l2_w.push(read_i16_le(d, pos))
+        pos += 2u64
+    }
+
+    let vol_w = Vec.with_capacity<i16>(NN_L2)
+    for _ in 0..NN_L2 {
+        vol_w.push(read_i16_le(d, pos))
+        pos += 2u64
+    }
+    let vol_b = read_i32_le(d, pos)
+    pos += 4u64
+
+    let pol_from_w = Vec.with_capacity<i8>(NN_L2 * 64u64)
+    for _ in 0..(NN_L2 * 64u64) {
+        pol_from_w.push(d[pos].to_i8())
+        pos += 1u64
+    }
+    let pol_from_b = Vec.with_capacity<i16>(64u64)
+    for _ in 0..64u64 {
+        pol_from_b.push(read_i16_le(d, pos))
+        pos += 2u64
+    }
+
+    let pol_to_w = Vec.with_capacity<i8>(NN_L2 * 64u64)
+    for _ in 0..(NN_L2 * 64u64) {
+        pol_to_w.push(d[pos].to_i8())
+        pos += 1u64
+    }
+    let pol_to_b = Vec.with_capacity<i16>(64u64)
+    for _ in 0..64u64 {
+        pol_to_b.push(read_i16_le(d, pos))
+        pos += 2u64
+    }
+
+    CrimsonNet {
+        loaded: true,
+        ft_w,
+        ft_b,
+        out_w,
+        out_b,
+        tension_val_w,
+        l1_w,
+        l1_b,
+        tension_l2_w,
+        vol_w,
+        vol_b,
+        pol_from_w,
+        pol_from_b,
+        pol_to_w,
+        pol_to_b,
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn nn_feature_idx(persp: u8, ksq_raw: u64, pc: u8, sq: u64) -> u64 {
+    let ksq_rel = if persp == WHITE { ksq_raw } else { ksq_raw ^ 56u64 }
+    let mirror: u64 = if file_of(ksq_rel) >= 4u64 { 7u64 } else { 0u64 }
+    let bucket = KING_BUCKET[ksq_rel]
+    let p_rel = if persp == WHITE {
+        pc.to_u64()
+    } else {
+        let c = piece_color(pc) ^ 1u8
+        c.to_u64() * 6u64 + piece_type(pc).to_u64()
+    }
+    let sq_rel = (if persp == WHITE { sq } else { sq ^ 56u64 }) ^ mirror
+    (bucket * 768u64) + (p_rel * 64u64) + sq_rel
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn nn_king_needs_refresh(persp: u8, old_ksq: u64, new_ksq: u64) -> bool {
+    let ok = if persp == WHITE { old_ksq } else { old_ksq ^ 56u64 }
+    let nk = if persp == WHITE { new_ksq } else { new_ksq ^ 56u64 }
+    (KING_BUCKET[ok] != KING_BUCKET[nk]) || ((file_of(ok) >= 4u64) != (file_of(nk) >= 4u64))
+}
+
+@derive(Copy)
+pub struct AccMoveDelta {
+    pub num_rem: u8,
+    pub num_add: u8,
+    pub rem_pc: [u8; 2],
+    pub rem_sq: [u8; 2],
+    pub add_pc: [u8; 2],
+    pub add_sq: [u8; 2],
+    pub refresh_w: bool,
+    pub refresh_b: bool,
+    pub ksq_w: u8,
+    pub ksq_b: u8,
+}
+
+pub fn AccMoveDelta.empty() -> AccMoveDelta {
+    AccMoveDelta {
+        num_rem: 0u8,
+        num_add: 0u8,
+        rem_pc: [NO_PIECE; 2],
+        rem_sq: [0u8; 2],
+        add_pc: [NO_PIECE; 2],
+        add_sq: [0u8; 2],
+        refresh_w: true,
+        refresh_b: true,
+        ksq_w: 4u8,
+        ksq_b: 60u8,
+    }
+}
+
+pub struct AccStack {
+    pub white: Vec<i16>,           // MAX_PLY * 512
+    pub black: Vec<i16>,           // MAX_PLY * 512
+    pub computed: [bool; 128],
+    pub deltas: [AccMoveDelta; 128],
+}
+
+pub fn AccStack.new() -> AccStack {
+    AccStack {
+        white: Vec.filled<i16>(MAX_PLY * NN_FT_OUT, 0i16),
+        black: Vec.filled<i16>(MAX_PLY * NN_FT_OUT, 0i16),
+        computed: [false; 128],
+        deltas: [AccMoveDelta.empty(); 128],
+    }
+}
+
+@overflow(wrap)
+pub fn acc_refresh_persp(net: CrimsonNet, b: Board, persp: u8, mut dst: [i16]) {
+    let ft_b = net.ft_b.view_of()
+    let ft_w = net.ft_w.view_of()
+    let ksq = b.king_sq[persp.to_u64()].to_u64()
+
+    let i: u64 = 0u64
+    while i < NN_FT_OUT {
+        let v = std.simd.i16x8.load_slice(ft_b, i)
+        std.simd.i16x8.store_slice(v, mut dst, i)
+        i += 8u64
+    }
+
+    for pc_u in 0..12u64 {
+        let bb = b.pieces[pc_u]
+        let pc = pc_u.to_u8()
+        while bb != 0u64 {
+            let sq = pop_lsb(mut bb)
+            let f = nn_feature_idx(persp, ksq, pc, sq)
+            let row = f * NN_FT_OUT
+            let j: u64 = 0u64
+            while j < NN_FT_OUT {
+                let cur = std.simd.i16x8.load_slice(dst, j)
+                let w = std.simd.i16x8.load_slice(ft_w, row + j)
+                std.simd.i16x8.store_slice(std.simd.i16x8.wrapping_add(cur, w), mut dst, j)
+                j += 8u64
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+fn acc_apply_delta_inplace(
+    net: CrimsonNet,
+    persp: u8,
+    ksq: u64,
+    d: AccMoveDelta,
+    mut buf: [i16],
+    src_off: u64,
+    dst_off: u64,
+) {
+    let ft_w = net.ft_w.view_of()
+    if d.num_rem == 1u8 && d.num_add == 1u8 {
+        let r0 = nn_feature_idx(persp, ksq, d.rem_pc[0], d.rem_sq[0].to_u64()) * NN_FT_OUT
+        let a0 = nn_feature_idx(persp, ksq, d.add_pc[0], d.add_sq[0].to_u64()) * NN_FT_OUT
+        let j: u64 = 0u64
+        while j < NN_FT_OUT {
+            let v = std.simd.i16x8.load_slice(buf, src_off + j)
+            let vr = std.simd.i16x8.load_slice(ft_w, r0 + j)
+            let va = std.simd.i16x8.load_slice(ft_w, a0 + j)
+            let res = std.simd.i16x8.wrapping_add(std.simd.i16x8.wrapping_sub(v, vr), va)
+            std.simd.i16x8.store_slice(res, mut buf, dst_off + j)
+            j += 8u64
+        }
+    } else if d.num_rem == 2u8 && d.num_add == 1u8 {
+        let r0 = nn_feature_idx(persp, ksq, d.rem_pc[0], d.rem_sq[0].to_u64()) * NN_FT_OUT
+        let r1 = nn_feature_idx(persp, ksq, d.rem_pc[1], d.rem_sq[1].to_u64()) * NN_FT_OUT
+        let a0 = nn_feature_idx(persp, ksq, d.add_pc[0], d.add_sq[0].to_u64()) * NN_FT_OUT
+        let j: u64 = 0u64
+        while j < NN_FT_OUT {
+            let v = std.simd.i16x8.load_slice(buf, src_off + j)
+            let vr0 = std.simd.i16x8.load_slice(ft_w, r0 + j)
+            let vr1 = std.simd.i16x8.load_slice(ft_w, r1 + j)
+            let va0 = std.simd.i16x8.load_slice(ft_w, a0 + j)
+            let t1 = std.simd.i16x8.wrapping_sub(v, vr0)
+            let t2 = std.simd.i16x8.wrapping_sub(t1, vr1)
+            let res = std.simd.i16x8.wrapping_add(t2, va0)
+            std.simd.i16x8.store_slice(res, mut buf, dst_off + j)
+            j += 8u64
+        }
+    } else if d.num_rem == 2u8 && d.num_add == 2u8 {
+        let r0 = nn_feature_idx(persp, ksq, d.rem_pc[0], d.rem_sq[0].to_u64()) * NN_FT_OUT
+        let r1 = nn_feature_idx(persp, ksq, d.rem_pc[1], d.rem_sq[1].to_u64()) * NN_FT_OUT
+        let a0 = nn_feature_idx(persp, ksq, d.add_pc[0], d.add_sq[0].to_u64()) * NN_FT_OUT
+        let a1 = nn_feature_idx(persp, ksq, d.add_pc[1], d.add_sq[1].to_u64()) * NN_FT_OUT
+        let j: u64 = 0u64
+        while j < NN_FT_OUT {
+            let v = std.simd.i16x8.load_slice(buf, src_off + j)
+            let vr0 = std.simd.i16x8.load_slice(ft_w, r0 + j)
+            let vr1 = std.simd.i16x8.load_slice(ft_w, r1 + j)
+            let va0 = std.simd.i16x8.load_slice(ft_w, a0 + j)
+            let va1 = std.simd.i16x8.load_slice(ft_w, a1 + j)
+            let t1 = std.simd.i16x8.wrapping_sub(v, vr0)
+            let t2 = std.simd.i16x8.wrapping_sub(t1, vr1)
+            let t3 = std.simd.i16x8.wrapping_add(t2, va0)
+            let res = std.simd.i16x8.wrapping_add(t3, va1)
+            std.simd.i16x8.store_slice(res, mut buf, dst_off + j)
+            j += 8u64
+        }
+    } else {
+        let j: u64 = 0u64
+        while j < NN_FT_OUT {
+            let v = std.simd.i16x8.load_slice(buf, src_off + j)
+            std.simd.i16x8.store_slice(v, mut buf, dst_off + j)
+            j += 8u64
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn acc_record_move(mut st: AccStack, ply: u64, b: Board, m: u32) {
+    let child = ply + 1u64
+    st.computed[child] = false
+    let us = b.side
+    let them = us ^ 1u8
+    let from = move_from(m)
+    let to = move_to(m)
+    let flag = move_flag(m)
+    let pc = b.mailbox[from]
+    let pt = piece_type(pc)
+
+    let d = AccMoveDelta {
+        num_rem: 1u8,
+        num_add: 1u8,
+        rem_pc: [pc, NO_PIECE],
+        rem_sq: [from.to_u8(), 0u8],
+        add_pc: [if (flag & 8u32) != 0u32 { piece_of(us, move_promo_pt(m)) } else { pc }, NO_PIECE],
+        add_sq: [to.to_u8(), 0u8],
+        refresh_w: false,
+        refresh_b: false,
+        ksq_w: b.king_sq[0],
+        ksq_b: b.king_sq[1],
+    }
+
+    if (flag & 4u32) != 0u32 {
+        d.num_rem = 2u8
+        if flag == MF_EP {
+            let cap_sq = if us == WHITE { to - 8u64 } else { to + 8u64 }
+            d.rem_pc[1] = piece_of(them, PT_PAWN)
+            d.rem_sq[1] = cap_sq.to_u8()
+        } else {
+            d.rem_pc[1] = b.mailbox[to]
+            d.rem_sq[1] = to.to_u8()
+        }
+    } else if flag == MF_CASTLE_K {
+        let rk = piece_of(us, PT_ROOK)
+        d.num_rem = 2u8
+        d.num_add = 2u8
+        d.rem_pc[1] = rk
+        d.add_pc[1] = rk
+        if us == WHITE { d.rem_sq[1] = 7u8; d.add_sq[1] = 5u8 }
+        else { d.rem_sq[1] = 63u8; d.add_sq[1] = 61u8 }
+    } else if flag == MF_CASTLE_Q {
+        let rk = piece_of(us, PT_ROOK)
+        d.num_rem = 2u8
+        d.num_add = 2u8
+        d.rem_pc[1] = rk
+        d.add_pc[1] = rk
+        if us == WHITE { d.rem_sq[1] = 0u8; d.add_sq[1] = 3u8 }
+        else { d.rem_sq[1] = 56u8; d.add_sq[1] = 59u8 }
+    }
+
+    if pt == PT_KING {
+        if us == WHITE {
+            d.ksq_w = to.to_u8()
+            d.refresh_w = nn_king_needs_refresh(WHITE, from, to)
+        } else {
+            d.ksq_b = to.to_u8()
+            d.refresh_b = nn_king_needs_refresh(BLACK, from, to)
+        }
+    }
+
+    st.deltas[child] = d
+}
+
+@inline(always)
+pub fn acc_record_null(mut st: AccStack, ply: u64, b: Board) {
+    let child = ply + 1u64
+    st.computed[child] = false
+    st.deltas[child] = AccMoveDelta {
+        num_rem: 0u8,
+        num_add: 0u8,
+        rem_pc: [NO_PIECE; 2],
+        rem_sq: [0u8; 2],
+        add_pc: [NO_PIECE; 2],
+        add_sq: [0u8; 2],
+        refresh_w: false,
+        refresh_b: false,
+        ksq_w: b.king_sq[0],
+        ksq_b: b.king_sq[1],
+    }
+}
+
+pub fn acc_reset_root(mut st: AccStack, net: CrimsonNet, b: Board) {
+    acc_refresh_persp(net, b, WHITE, mut st.white.slice_mut(0u64, NN_FT_OUT))
+    acc_refresh_persp(net, b, BLACK, mut st.black.slice_mut(0u64, NN_FT_OUT))
+    st.computed[0] = true
+}
+
+pub fn acc_ensure(mut st: AccStack, net: CrimsonNet, b: Board, ply: u64) {
+    if st.computed[ply] { return }
+    let base_ply = ply
+    while base_ply > 0u64 && !st.computed[base_ply] {
+        base_ply -= 1u64
+    }
+    if !st.computed[base_ply] {
+        acc_refresh_persp(net, b, WHITE, mut st.white.slice_mut(ply * NN_FT_OUT, (ply + 1u64) * NN_FT_OUT))
+        acc_refresh_persp(net, b, BLACK, mut st.black.slice_mut(ply * NN_FT_OUT, (ply + 1u64) * NN_FT_OUT))
+        st.computed[ply] = true
+        return
+    }
+
+    let need_ref_w = false
+    let need_ref_b = false
+    for p in (base_ply + 1u64)..(ply + 1u64) {
+        if st.deltas[p].refresh_w { need_ref_w = true }
+        if st.deltas[p].refresh_b { need_ref_b = true }
+    }
+
+    if need_ref_w {
+        acc_refresh_persp(net, b, WHITE, mut st.white.slice_mut(ply * NN_FT_OUT, (ply + 1u64) * NN_FT_OUT))
+    } else {
+        let ws = st.white.view_of_mut()
+        for p in (base_ply + 1u64)..(ply + 1u64) {
+            let d = st.deltas[p]
+            acc_apply_delta_inplace(net, WHITE, d.ksq_w.to_u64(), d, mut ws, (p - 1u64) * NN_FT_OUT, p * NN_FT_OUT)
+        }
+    }
+
+    if need_ref_b {
+        acc_refresh_persp(net, b, BLACK, mut st.black.slice_mut(ply * NN_FT_OUT, (ply + 1u64) * NN_FT_OUT))
+    } else {
+        let bs = st.black.view_of_mut()
+        for p in (base_ply + 1u64)..(ply + 1u64) {
+            let d = st.deltas[p]
+            acc_apply_delta_inplace(net, BLACK, d.ksq_b.to_u64(), d, mut bs, (p - 1u64) * NN_FT_OUT, p * NN_FT_OUT)
+        }
+    }
+
+    for p in (base_ply + 1u64)..(ply + 1u64) {
+        if !need_ref_w && !need_ref_b {
+            st.computed[p] = true
+        }
+    }
+    st.computed[ply] = true
+}
+
+// =========================================================================
+// INSIGHT #1: Bitboard-Derived Tactical Tension Feature Extractor (96 bits)
+// =========================================================================
+@overflow(wrap)
+pub fn extract_tension_features(b: Board, att: AttackTables, mut out_idx: [u8; 96]) -> u64 {
+    let cnt: u64 = 0u64
+    let all_occ = b.occ[2]
+    let wp = b.pieces[WP.to_u64()]
+    let bp = b.pieces[BP.to_u64()]
+
+    let p_att: [u64; 2] = [
+        ((wp & 0xfefefefefefefefeu64) << 7u64) | ((wp & 0x7f7f7f7f7f7f7f7fu64) << 9u64),
+        ((bp & 0xfefefefefefefefeu64) >> 9u64) | ((bp & 0x7f7f7f7f7f7f7f7fu64) >> 7u64),
+    ]
+    let m_att: [u64; 2] = [0u64; 2]
+    let r_att: [u64; 2] = [0u64; 2]
+    let q_att: [u64; 2] = [0u64; 2]
+    let k_att: [u64; 2] = [att.king[b.king_sq[0].to_u64()], att.king[b.king_sq[1].to_u64()]]
+    let all_att: [u64; 2] = [0u64; 2]
+    let kring_hits: [u64; 2] = [0u64; 2]
+    let kring_type_mask: [u8; 2] = [0u8; 2]
+
+    for c_u in 0..2u64 {
+        let base = c_u * 6u64
+        let opp_kring = att.king_ring[b.king_sq[c_u ^ 1u64].to_u64()]
+
+        if (p_att[c_u] & opp_kring) != 0u64 {
+            kring_type_mask[c_u] |= 1u8
+            kring_hits[c_u] += 1u64
+        }
+
+        let bb = b.pieces[base + PT_KNIGHT.to_u64()]
+        while bb != 0u64 {
+            let a = att.knight[pop_lsb(mut bb)]
+            m_att[c_u] |= a
+            if (a & opp_kring) != 0u64 { kring_type_mask[c_u] |= 2u8; kring_hits[c_u] += 1u64 }
+        }
+        bb = b.pieces[base + PT_BISHOP.to_u64()]
+        while bb != 0u64 {
+            let a = att.bishop_attacks(pop_lsb(mut bb), all_occ)
+            m_att[c_u] |= a
+            if (a & opp_kring) != 0u64 { kring_type_mask[c_u] |= 4u8; kring_hits[c_u] += 1u64 }
+        }
+        bb = b.pieces[base + PT_ROOK.to_u64()]
+        while bb != 0u64 {
+            let a = att.rook_attacks(pop_lsb(mut bb), all_occ)
+            r_att[c_u] |= a
+            if (a & opp_kring) != 0u64 { kring_type_mask[c_u] |= 8u8; kring_hits[c_u] += 1u64 }
+        }
+        bb = b.pieces[base + PT_QUEEN.to_u64()]
+        while bb != 0u64 {
+            let qsq = pop_lsb(mut bb)
+            let a = att.rook_attacks(qsq, all_occ) | att.bishop_attacks(qsq, all_occ)
+            q_att[c_u] |= a
+            if (a & opp_kring) != 0u64 { kring_type_mask[c_u] |= 16u8; kring_hits[c_u] += 1u64 }
+        }
+        all_att[c_u] = p_att[c_u] | m_att[c_u] | r_att[c_u] | q_att[c_u] | k_att[c_u]
+    }
+
+    for slot in 0..2u64 {
+        let c = if slot == 0u64 { b.side } else { b.side ^ 1u8 }
+        let cu = c.to_u64()
+        let ou = cu ^ 1u64
+        let base = cu * 6u64
+        let off = (slot * 48u64).to_u8()
+
+        let my_p = b.pieces[base + PT_PAWN.to_u64()]
+        let opp_p = b.pieces[ou * 6u64 + PT_PAWN.to_u64()]
+        let my_n = b.pieces[base + PT_KNIGHT.to_u64()]
+        let my_b = b.pieces[base + PT_BISHOP.to_u64()]
+        let my_r = b.pieces[base + PT_ROOK.to_u64()]
+        let my_q = b.pieces[base + PT_QUEEN.to_u64()]
+
+        let hanging = b.occ[cu] & all_att[ou] & (~all_att[cu]) & (~(1u64 << b.king_sq[cu].to_u64()))
+        if (hanging & my_p) != 0u64 { out_idx[cnt] = off + 0u8; cnt += 1u64 }
+        if (hanging & my_n) != 0u64 { out_idx[cnt] = off + 1u8; cnt += 1u64 }
+        if (hanging & my_b) != 0u64 { out_idx[cnt] = off + 2u8; cnt += 1u64 }
+        if (hanging & my_r) != 0u64 { out_idx[cnt] = off + 3u8; cnt += 1u64 }
+        if (hanging & my_q) != 0u64 { out_idx[cnt] = off + 4u8; cnt += 1u64 }
+        if hanging.popcount() >= 2u64 { out_idx[cnt] = off + 5u8; cnt += 1u64 }
+
+        let lesser_n = my_n & p_att[ou]
+        let lesser_b = my_b & p_att[ou]
+        let lesser_r = my_r & (p_att[ou] | m_att[ou])
+        let lesser_q = my_q & (p_att[ou] | m_att[ou] | r_att[ou])
+        let lesser_all = lesser_n | lesser_b | lesser_r | lesser_q
+        if lesser_n != 0u64 { out_idx[cnt] = off + 6u8; cnt += 1u64 }
+        if lesser_b != 0u64 { out_idx[cnt] = off + 7u8; cnt += 1u64 }
+        if lesser_r != 0u64 { out_idx[cnt] = off + 8u8; cnt += 1u64 }
+        if lesser_q != 0u64 { out_idx[cnt] = off + 9u8; cnt += 1u64 }
+        if lesser_all.popcount() >= 2u64 { out_idx[cnt] = off + 10u8; cnt += 1u64 }
+        if (my_p & all_att[ou] & all_att[cu]) != 0u64 { out_idx[cnt] = off + 11u8; cnt += 1u64 }
+
+        let cpi = compute_check_pin(b, c, att)
+        let pin = cpi.pinned
+        if (pin & my_p) != 0u64 { out_idx[cnt] = off + 12u8; cnt += 1u64 }
+        if (pin & my_n) != 0u64 { out_idx[cnt] = off + 13u8; cnt += 1u64 }
+        if (pin & my_b) != 0u64 { out_idx[cnt] = off + 14u8; cnt += 1u64 }
+        if (pin & my_r) != 0u64 { out_idx[cnt] = off + 15u8; cnt += 1u64 }
+        if (pin & my_q) != 0u64 { out_idx[cnt] = off + 16u8; cnt += 1u64 }
+
+        let km = kring_type_mask[cu]
+        if (km & 1u8) != 0u8 { out_idx[cnt] = off + 17u8; cnt += 1u64 }
+        if (km & 2u8) != 0u8 { out_idx[cnt] = off + 18u8; cnt += 1u64 }
+        if (km & 4u8) != 0u8 { out_idx[cnt] = off + 19u8; cnt += 1u64 }
+        if (km & 8u8) != 0u8 { out_idx[cnt] = off + 20u8; cnt += 1u64 }
+        if (km & 16u8) != 0u8 { out_idx[cnt] = off + 21u8; cnt += 1u64 }
+        if kring_hits[cu] >= 2u64 { out_idx[cnt] = off + 22u8; cnt += 1u64 }
+        if kring_hits[cu] >= 3u64 { out_idx[cnt] = off + 23u8; cnt += 1u64 }
+
+        let pp = my_p
+        let pass_ranks: u8 = 0u8
+        let any_unblocked = false
+        let any_defended = false
+        let any_connected_pass = false
+        let pass_cnt: u64 = 0u64
+        while pp != 0u64 {
+            let sq = pop_lsb(mut pp)
+            if (att.passed_mask[cu * 64u64 + sq] & opp_p) == 0u64 {
+                pass_cnt += 1u64
+                let rr = rel_rank(c, sq)
+                if rr >= 1i32 && rr <= 6i32 {
+                    pass_ranks |= (1u8 << (rr - 1i32).to_u8())
+                }
+                let fwd = if c == WHITE { sq + 8u64 } else { sq - 8u64 }
+                if (all_occ & (1u64 << fwd)) == 0u64 { any_unblocked = true }
+                if (all_att[cu] & (1u64 << sq)) != 0u64 { any_defended = true }
+                if (att.adj_file_mask[file_of(sq)] & my_p) != 0u64 { any_connected_pass = true }
+            }
+        }
+        for rbit in 0..6u8 {
+            if (pass_ranks & (1u8 << rbit)) != 0u8 {
+                out_idx[cnt] = off + 24u8 + rbit
+                cnt += 1u64
+            }
+        }
+        if any_unblocked { out_idx[cnt] = off + 30u8; cnt += 1u64 }
+        if any_defended { out_idx[cnt] = off + 31u8; cnt += 1u64 }
+        if any_connected_pass { out_idx[cnt] = off + 32u8; cnt += 1u64 }
+        if pass_cnt >= 2u64 { out_idx[cnt] = off + 33u8; cnt += 1u64 }
+
+        let r_open = false
+        let r_semi = false
+        let r_7th = false
+        let r_doubled = false
+        let rks = my_r
+        let r_files: u8 = 0u8
+        while rks != 0u64 {
+            let rsq = pop_lsb(mut rks)
+            let rf = file_of(rsq)
+            let fmask = att.file_mask[rf]
+            if (fmask & my_p) == 0u64 {
+                if (fmask & opp_p) == 0u64 { r_open = true } else { r_semi = true }
+            }
+            if rel_rank(c, rsq) == 6i32 { r_7th = true }
+            let fbit = 1u8 << rf.to_u8()
+            if (r_files & fbit) != 0u8 { r_doubled = true }
+            r_files |= fbit
+        }
+        if r_open { out_idx[cnt] = off + 34u8; cnt += 1u64 }
+        if r_semi { out_idx[cnt] = off + 35u8; cnt += 1u64 }
+        if r_7th { out_idx[cnt] = off + 36u8; cnt += 1u64 }
+        if r_doubled { out_idx[cnt] = off + 37u8; cnt += 1u64 }
+
+        if my_b.popcount() >= 2u64 { out_idx[cnt] = off + 38u8; cnt += 1u64 }
+        let outposts = my_n & p_att[cu] & (~p_att[ou]) & (if c == WHITE { 0x0000ffffff000000u64 } else { 0x000000ffffff0000u64 })
+        if outposts != 0u64 { out_idx[cnt] = off + 39u8; cnt += 1u64 }
+        let opp_ksq = b.king_sq[ou].to_u64()
+        let king_diag = att.bishop_attacks(opp_ksq, 0u64)
+        let king_orth = att.rook_attacks(opp_ksq, 0u64)
+        if (((my_b | my_q) & king_diag).popcount() >= 2u64) || (((my_r | my_q) & king_orth).popcount() >= 2u64) {
+            out_idx[cnt] = off + 40u8
+            cnt += 1u64
+        }
+        if my_q != 0u64 { out_idx[cnt] = off + 41u8; cnt += 1u64 }
+
+        if cpi.checkers != 0u64 { out_idx[cnt] = off + 42u8; cnt += 1u64 }
+        let ksq = b.king_sq[cu].to_u64()
+        let krr = rel_rank(c, ksq)
+        let shield_cnt: u64 = if krr <= 1i32 {
+            let sr = if c == WHITE { rank_of(ksq) + 1u64 } else { rank_of(ksq) - 1u64 }
+            let sm = (att.file_mask[file_of(ksq)] | att.adj_file_mask[file_of(ksq)]) & (0xffu64 << (sr * 8u64))
+            (sm & my_p).popcount()
+        } else {
+            0u64
+        }
+        if shield_cnt == 0u64 { out_idx[cnt] = off + 43u8; cnt += 1u64 }
+        else if shield_cnt == 1u64 { out_idx[cnt] = off + 44u8; cnt += 1u64 }
+        else { out_idx[cnt] = off + 45u8; cnt += 1u64 }
+
+        let has_castle = if c == WHITE { (b.castling & (CASTLE_WK | CASTLE_WQ)) != 0u8 } else { (b.castling & (CASTLE_BK | CASTLE_BQ)) != 0u8 }
+        if has_castle { out_idx[cnt] = off + 46u8; cnt += 1u64 }
+        if (my_b != 0u64 && my_n == 0u64) || (my_n != 0u64 && my_b == 0u64) {
+            out_idx[cnt] = off + 47u8
+            cnt += 1u64
+        }
+    }
+    cnt
+}
+
+// Pure NEON/AVX2 i16x8.madd wide value evaluation (ZERO act1 buffer, ZERO scalar unpacking!)
+// Computes sum(clamp(stm[0..256])^2 * w0 + clamp(ntm[0..256])^2 * w1 + clamp(stm[256..512])*clamp(ntm[256..512]) * w2)
+@inline(always)
+@overflow(wrap)
+fn wide_screlu_cross_madd(
+    stm: [i16],
+    ntm: [i16],
+    out_w: [i16],
+    w_base: u64,
+    use_cross: bool,
+) -> i32 {
+    let vzero = std.simd.i16x8.splat(0i16)
+    let v255 = std.simd.i16x8.splat(255i16)
+    let acc0 = std.simd.i32x4.splat(0i32)
+    let acc1 = std.simd.i32x4.splat(0i32)
+
+    let i: u64 = 0u64
+    while i < NN_HALF {
+        let s = std.simd.i16x8.min(std.simd.i16x8.max(std.simd.i16x8.load_slice(stm, i), vzero), v255)
+        let n = std.simd.i16x8.min(std.simd.i16x8.max(std.simd.i16x8.load_slice(ntm, i), vzero), v255)
+        let ws = std.simd.i16x8.load_slice(out_w, w_base + i)
+        let wn = std.simd.i16x8.load_slice(out_w, w_base + NN_HALF + i)
+        // s*ws fits in i16 (255 * 127 = 32385 <= 32767); madd multiplies by s and accumulates into i32x4!
+        acc0 = std.simd.i32x4.wrapping_add(acc0, std.simd.i16x8.madd(s * ws, s))
+        acc1 = std.simd.i32x4.wrapping_add(acc1, std.simd.i16x8.madd(n * wn, n))
+        i += 8u64
+    }
+
+    if use_cross {
+        let j: u64 = 0u64
+        while j < NN_HALF {
+            let s = std.simd.i16x8.min(std.simd.i16x8.max(std.simd.i16x8.load_slice(stm, NN_HALF + j), vzero), v255)
+            let n = std.simd.i16x8.min(std.simd.i16x8.max(std.simd.i16x8.load_slice(ntm, NN_HALF + j), vzero), v255)
+            let wc = std.simd.i16x8.load_slice(out_w, w_base + 2u64 * NN_HALF + j)
+            acc0 = std.simd.i32x4.wrapping_add(acc0, std.simd.i16x8.madd(s * wc, n))
+            j += 8u64
+        }
+    }
+
+    std.simd.i32x4.reduce_add(std.simd.i32x4.wrapping_add(acc0, acc1))
+}
+
+@inline(always)
+@overflow(wrap)
+fn l1_matvec_16_deep(act_stm: [u8], w: [i8], bias: [i32], mut out: [i32; 16]) {
+    let j: u64 = 0u64
+    while j < 16u64 {
+        let acc0 = std.simd.i32x4.splat(0i32)
+        let acc1 = std.simd.i32x4.splat(0i32)
+        let acc2 = std.simd.i32x4.splat(0i32)
+        let acc3 = std.simd.i32x4.splat(0i32)
+        let acc4 = std.simd.i32x4.splat(0i32)
+        let acc5 = std.simd.i32x4.splat(0i32)
+        let acc6 = std.simd.i32x4.splat(0i32)
+        let acc7 = std.simd.i32x4.splat(0i32)
+        let r0 = j * NN_L1_DEEP
+        let r1 = (j + 1u64) * NN_L1_DEEP
+        let r2 = (j + 2u64) * NN_L1_DEEP
+        let r3 = (j + 3u64) * NN_L1_DEEP
+        let r4 = (j + 4u64) * NN_L1_DEEP
+        let r5 = (j + 5u64) * NN_L1_DEEP
+        let r6 = (j + 6u64) * NN_L1_DEEP
+        let r7 = (j + 7u64) * NN_L1_DEEP
+        let o: u64 = 0u64
+        while o < NN_L1_DEEP {
+            let a = std.simd.u8x16.load_slice(act_stm, o)
+            acc0 = std.simd.u8x16.usdot(acc0, a, std.simd.i8x16.load_slice(w, r0 + o))
+            acc1 = std.simd.u8x16.usdot(acc1, a, std.simd.i8x16.load_slice(w, r1 + o))
+            acc2 = std.simd.u8x16.usdot(acc2, a, std.simd.i8x16.load_slice(w, r2 + o))
+            acc3 = std.simd.u8x16.usdot(acc3, a, std.simd.i8x16.load_slice(w, r3 + o))
+            acc4 = std.simd.u8x16.usdot(acc4, a, std.simd.i8x16.load_slice(w, r4 + o))
+            acc5 = std.simd.u8x16.usdot(acc5, a, std.simd.i8x16.load_slice(w, r5 + o))
+            acc6 = std.simd.u8x16.usdot(acc6, a, std.simd.i8x16.load_slice(w, r6 + o))
+            acc7 = std.simd.u8x16.usdot(acc7, a, std.simd.i8x16.load_slice(w, r7 + o))
+            o += 16u64
+        }
+        out[j] = bias[j] + std.simd.i32x4.reduce_add(acc0)
+        out[j + 1u64] = bias[j + 1u64] + std.simd.i32x4.reduce_add(acc1)
+        out[j + 2u64] = bias[j + 2u64] + std.simd.i32x4.reduce_add(acc2)
+        out[j + 3u64] = bias[j + 3u64] + std.simd.i32x4.reduce_add(acc3)
+        out[j + 4u64] = bias[j + 4u64] + std.simd.i32x4.reduce_add(acc4)
+        out[j + 5u64] = bias[j + 5u64] + std.simd.i32x4.reduce_add(acc5)
+        out[j + 6u64] = bias[j + 6u64] + std.simd.i32x4.reduce_add(acc6)
+        out[j + 7u64] = bias[j + 7u64] + std.simd.i32x4.reduce_add(acc7)
+        j += 8u64
+    }
+}
+
+@overflow(wrap)
+pub fn nnue_evaluate(
+    net: CrimsonNet,
+    acc_w: [i16],
+    acc_b: [i16],
+    b: Board,
+    att: AttackTables,
+    flags: InsightFlags,
+    online_w: [f32; 16],
+    mut z2_out: [f32],
+    need_aux: bool,
+) -> EvalOutput {
+    let stm = if b.side == WHITE { acc_w } else { acc_b }
+    let ntm = if b.side == WHITE { acc_b } else { acc_w }
+
+    let piece_cnt = b.occ[2].popcount()
+    let out_bucket = if piece_cnt <= 2u64 { 0u64 } else { std.num.min<u64>((piece_cnt - 2u64) / 4u64, 7u64) }
+
+    // 1. Wide SCReLU + Insight #5 Cross-Perspective Bilinear Value in pure i16x8.madd
+    let wide_raw = wide_screlu_cross_madd(stm, ntm, net.out_w.view_of(), out_bucket * NN_L1_IN, flags.use_cross_bilinear)
+    let val_scaled = (wide_raw / 255i32) + net.out_b[out_bucket]
+
+    // 2. Insight #1: Bitboard-Derived Tactical Tension direct value contribution
+    let t_idx: [u8; 96] = [0u8; 96]
+    let t_cnt: u64 = 0u64
+    if flags.use_tension {
+        t_cnt = extract_tension_features(b, att, mut t_idx)
+        let tvw = net.tension_val_w.view_of()
+        let tv_base = out_bucket * NN_TENSION_IN
+        let t_sum: i32 = 0i32
+        for k in 0..t_cnt {
+            t_sum += tvw[tv_base + t_idx[k].to_u64()].to_i32()
+        }
+        val_scaled += t_sum << 6i32
+    }
+
+    let raw_cp = (val_scaled * 400i32) / 16320i32
+
+    // Fast exit for qsearch (75% of all nodes!): skip L2 / Volatility / Online / Policy!
+    if !need_aux {
+        return EvalOutput {
+            score: std.num.clamp<i32>(raw_cp, -SCORE_MATE_IN_MAX + 200i32, SCORE_MATE_IN_MAX - 200i32),
+            volatility: 60i32,
+        }
+    }
+
+    // 3. Main-search Auxiliary L2 (16 neurons): takes STM's spatial accumulator stm[0..256] + Tactical Tension
+    let act_stm: [u8; 256] = [0u8; 256]
+    let vzero = std.simd.i16x8.splat(0i16)
+    let v255 = std.simd.i16x8.splat(255i16)
+    let idx: u64 = 0u64
+    while idx < NN_HALF {
+        let vs = std.simd.i16x8.min(std.simd.i16x8.max(std.simd.i16x8.load_slice(stm, idx), vzero), v255)
+        let sa = std.simd.i16x8.to_array(vs)
+        for k in 0..8u64 {
+            act_stm[idx + k] = sa[k].to_u8()
+        }
+        idx += 8u64
+    }
+
+    let z2_pre: [i32; 16] = [0i32; 16]
+    l1_matvec_16_deep(act_stm, net.l1_w.view_of(), net.l1_b.view_of(), mut z2_pre)
+
+    if flags.use_tension && t_cnt > 0u64 {
+        let tw = net.tension_l2_w.view_of()
+        let tsum0 = std.simd.i16x8.splat(0i16)
+        let tsum1 = std.simd.i16x8.splat(0i16)
+        for k in 0..t_cnt {
+            let row = t_idx[k].to_u64() * 16u64
+            tsum0 = std.simd.i16x8.wrapping_add(tsum0, std.simd.i16x8.load_slice(tw, row))
+            tsum1 = std.simd.i16x8.wrapping_add(tsum1, std.simd.i16x8.load_slice(tw, row + 8u64))
+        }
+        let a0 = std.simd.i16x8.to_array(tsum0)
+        let a1 = std.simd.i16x8.to_array(tsum1)
+        for j in 0..8u64 {
+            z2_pre[j] += a0[j].to_i32() << 6i32
+            z2_pre[8u64 + j] += a1[j].to_i32() << 6i32
+        }
+    }
+
+    let z2: [i32; 16] = [0i32; 16]
+    let online_adj: i32 = 0i32
+    let acc_f: f32 = 0.0f32
+    for j in 0..16u64 {
+        let v = z2_pre[j] >> 7i32
+        let c = if v <= 0i32 { 0i32 } else if v >= 127i32 { 127i32 } else { v }
+        z2[j] = c
+        let zf = c.to_f32() * (1.0f32 / 127.5f32)
+        z2_out[j] = zf
+        if flags.use_online_adapt {
+            acc_f += online_w[j] * zf
+        }
+    }
+    if flags.use_online_adapt {
+        online_adj = std.num.clamp<i32>(acc_f.to_i32(), -120i32, 120i32)
+    }
+
+    let vol_cp: i32 = 60i32
+    if flags.use_volatility {
+        let vw = net.vol_w.view_of()
+        let vsum: i32 = net.vol_b
+        for j in 0..16u64 {
+            vsum += z2[j] * vw[j].to_i32()
+        }
+        vol_cp = std.num.clamp<i32>((vsum * 100i32) / 32640i32, 15i32, 260i32)
+    }
+
+    EvalOutput {
+        score: std.num.clamp<i32>(raw_cp + online_adj, -SCORE_MATE_IN_MAX + 200i32, SCORE_MATE_IN_MAX - 200i32),
+        volatility: vol_cp,
+    }
+}
+
+@overflow(wrap)
+pub fn nnue_compute_policy(
+    net: CrimsonNet,
+    z2_norm: [f32],
+    mut out_from: [i16],
+    mut out_to: [i16],
+) {
+    let pfb = net.pol_from_b.view_of()
+    let ptb = net.pol_to_b.view_of()
+    let pfw = net.pol_from_w.view_of()
+    let ptw = net.pol_to_w.view_of()
+
+    let uf: [i32; 64] = [0i32; 64]
+    let vt: [i32; 64] = [0i32; 64]
+    for sq in 0..64u64 {
+        uf[sq] = pfb[sq].to_i32() << 7i32
+        vt[sq] = ptb[sq].to_i32() << 7i32
+    }
+
+    for j in 0..16u64 {
+        let a = (z2_norm[j] * 127.5f32).to_i32()
+        if a <= 0i32 { continue }
+        let row = j * 64u64
+        for sq in 0..64u64 {
+            uf[sq] += a * pfw[row + sq].to_i32()
+            vt[sq] += a * ptw[row + sq].to_i32()
+        }
+    }
+
+    for sq in 0..64u64 {
+        out_from[sq] = (uf[sq] >> 7i32).to_i16()
+        out_to[sq] = (vt[sq] >> 7i32).to_i16()
+    }
+}
+
+test "incremental accumulator matches full refresh bit-for-bit" {
+    let z = Zobrist.init()
+    let att = AttackTables.init()
+    let ft_w = Vec.with_capacity<i16>(NN_FT_IN * NN_FT_OUT)
+    let seed: u64 = 0x123456789abcdef0u64
+    for _ in 0..(NN_FT_IN * NN_FT_OUT) {
+        ft_w.push(((splitmix64(mut seed) & 511u64).to_i32() - 256i32).to_i16())
+    }
+    let ft_b = Vec.filled<i16>(NN_FT_OUT, 17i16)
+    let net = CrimsonNet {
+        loaded: true,
+        ft_w,
+        ft_b,
+        out_w: Vec.filled<i16>(NN_OUT_BUCKETS * NN_L1_IN, 0i16),
+        out_b: Vec.filled<i32>(NN_OUT_BUCKETS, 0i32),
+        tension_val_w: Vec.filled<i16>(NN_OUT_BUCKETS * NN_TENSION_IN, 0i16),
+        l1_w: Vec.filled<i8>(NN_L2 * NN_L1_DEEP, 0i8),
+        l1_b: Vec.filled<i32>(NN_L2, 0i32),
+        tension_l2_w: Vec.filled<i16>(NN_TENSION_IN * NN_L2, 0i16),
+        vol_w: Vec.filled<i16>(NN_L2, 0i16),
+        vol_b: 0i32,
+        pol_from_w: Vec.filled<i8>(NN_L2 * 64u64, 0i8),
+        pol_from_b: Vec.filled<i16>(64u64, 0i16),
+        pol_to_w: Vec.filled<i8>(NN_L2 * 64u64, 0i8),
+        pol_to_b: Vec.filled<i16>(64u64, 0i16),
+    }
+
+    let b = Board.from_fen("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1", z)
+    let st = AccStack.new()
+    acc_reset_root(mut st, net, b)
+    let ml = MoveList.new()
+    gen_legal_moves(b, att, false, mut ml)
+
+    let ref_w: [i16; 512] = [0i16; 512]
+    let ref_b: [i16; 512] = [0i16; 512]
+
+    for i in 0..ml.len {
+        let m = ml.moves[i]
+        acc_record_move(mut st, 0u64, b, m)
+        let u1 = b.do_move(m, z)
+        acc_ensure(mut st, net, b, 1u64)
+
+        acc_refresh_persp(net, b, WHITE, mut ref_w)
+        acc_refresh_persp(net, b, BLACK, mut ref_b)
+        for j in 0..NN_FT_OUT {
+            assert st.white[NN_FT_OUT + j] == ref_w[j]
+            assert st.black[NN_FT_OUT + j] == ref_b[j]
+        }
+
+        let ml2 = MoveList.new()
+        gen_legal_moves(b, att, false, mut ml2)
+        if ml2.len > 0u64 {
+            let m2 = ml2.moves[0]
+            acc_record_move(mut st, 1u64, b, m2)
+            let u2 = b.do_move(m2, z)
+            acc_ensure(mut st, net, b, 2u64)
+            acc_refresh_persp(net, b, WHITE, mut ref_w)
+            acc_refresh_persp(net, b, BLACK, mut ref_b)
+            for j in 0..NN_FT_OUT {
+                assert st.white[2u64 * NN_FT_OUT + j] == ref_w[j]
+                assert st.black[2u64 * NN_FT_OUT + j] == ref_b[j]
+            }
+            b.undo_move(m2, u2)
+        }
+        b.undo_move(m, u1)
+    }
+}

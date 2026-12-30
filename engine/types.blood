@@ -1,0 +1,217 @@
+namespace crimson
+
+// Piece types (0..5)
+pub const PT_PAWN: u8 = 0u8
+pub const PT_KNIGHT: u8 = 1u8
+pub const PT_BISHOP: u8 = 2u8
+pub const PT_ROOK: u8 = 3u8
+pub const PT_QUEEN: u8 = 4u8
+pub const PT_KING: u8 = 5u8
+pub const PT_NONE: u8 = 6u8
+
+// Colors
+pub const WHITE: u8 = 0u8
+pub const BLACK: u8 = 1u8
+
+// Piece indices (0..11, 12 = empty)
+pub const WP: u8 = 0u8
+pub const WN: u8 = 1u8
+pub const WB: u8 = 2u8
+pub const WR: u8 = 3u8
+pub const WQ: u8 = 4u8
+pub const WK: u8 = 5u8
+pub const BP: u8 = 6u8
+pub const BN: u8 = 7u8
+pub const BB: u8 = 8u8
+pub const BR: u8 = 9u8
+pub const BQ: u8 = 10u8
+pub const BK: u8 = 11u8
+pub const NO_PIECE: u8 = 12u8
+
+pub const NO_SQ: u8 = 64u8
+
+// Castling flags
+pub const CASTLE_WK: u8 = 1u8
+pub const CASTLE_WQ: u8 = 2u8
+pub const CASTLE_BK: u8 = 4u8
+pub const CASTLE_BQ: u8 = 8u8
+
+// Move flags (4 bits)
+pub const MF_QUIET: u32 = 0u32
+pub const MF_DOUBLE_PUSH: u32 = 1u32
+pub const MF_CASTLE_K: u32 = 2u32
+pub const MF_CASTLE_Q: u32 = 3u32
+pub const MF_CAPTURE: u32 = 4u32
+pub const MF_EP: u32 = 5u32
+pub const MF_PROMO_N: u32 = 8u32
+pub const MF_PROMO_B: u32 = 9u32
+pub const MF_PROMO_R: u32 = 10u32
+pub const MF_PROMO_Q: u32 = 11u32
+pub const MF_PROMO_CAP_N: u32 = 12u32
+pub const MF_PROMO_CAP_B: u32 = 13u32
+pub const MF_PROMO_CAP_R: u32 = 14u32
+pub const MF_PROMO_CAP_Q: u32 = 15u32
+
+pub const MOVE_NONE: u32 = 0u32
+
+// Search score constants
+pub const SCORE_INF: i32 = 32000i32
+pub const SCORE_MATE: i32 = 31000i32
+pub const SCORE_MATE_IN_MAX: i32 = 30000i32
+pub const SCORE_NONE: i32 = 32002i32
+pub const MAX_PLY: u64 = 128u64
+
+@inline(always)
+@overflow(wrap)
+pub fn make_move(from: u64, to: u64, flag: u32) -> u32 {
+    (from.to_u32()) | (to.to_u32() << 6u32) | (flag << 12u32)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn move_from(m: u32) -> u64 {
+    (m & 63u32).to_u64()
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn move_to(m: u32) -> u64 {
+    ((m >> 6u32) & 63u32).to_u64()
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn move_flag(m: u32) -> u32 {
+    (m >> 12u32) & 15u32
+}
+
+@inline(always)
+pub fn move_is_capture(m: u32) -> bool {
+    (move_flag(m) & 4u32) != 0u32
+}
+
+@inline(always)
+pub fn move_is_promo(m: u32) -> bool {
+    (move_flag(m) & 8u32) != 0u32
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn move_promo_pt(m: u32) -> u8 {
+    ((move_flag(m) & 3u32) + 1u32).to_u8()
+}
+
+@inline(always)
+pub fn piece_of(color: u8, pt: u8) -> u8 {
+    color * 6u8 + pt
+}
+
+@inline(always)
+pub fn piece_color(pc: u8) -> u8 {
+    if pc < 6u8 { WHITE } else { BLACK }
+}
+
+@inline(always)
+pub fn piece_type(pc: u8) -> u8 {
+    if pc < 6u8 { pc } else { pc - 6u8 }
+}
+
+@inline(always)
+pub fn rank_of(sq: u64) -> u64 {
+    sq >> 3u64
+}
+
+@inline(always)
+pub fn file_of(sq: u64) -> u64 {
+    sq & 7u64
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn bb_of(sq: u64) -> u64 {
+    1u64 << sq
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn pop_lsb(mut bb: u64) -> u64 {
+    let sq = bb.trailing_zeros()
+    bb &= bb - 1u64
+    sq
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn splitmix64(mut state: u64) -> u64 {
+    state += 0x9e3779b97f4a7c15u64
+    let z = state
+    z = (z ^ (z >> 30u64)) * 0xbf58476d1ce4e5b9u64
+    z = (z ^ (z >> 27u64)) * 0x94d049bb133111ebu64
+    z ^ (z >> 31u64)
+}
+
+pub fn sq_to_str(sq: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(2u64)
+    b.push_byte((97u64 + file_of(sq)).to_u8())
+    b.push_byte((49u64 + rank_of(sq)).to_u8())
+    b.to_str() ?? "a1"
+}
+
+pub fn move_to_uci(m: u32) -> str {
+    if m == MOVE_NONE {
+        return "0000"
+    }
+    let f = move_from(m)
+    let t = move_to(m)
+    let b = std.bytes.Bytes.with_capacity(5u64)
+    b.push_byte((97u64 + file_of(f)).to_u8())
+    b.push_byte((49u64 + rank_of(f)).to_u8())
+    b.push_byte((97u64 + file_of(t)).to_u8())
+    b.push_byte((49u64 + rank_of(t)).to_u8())
+    if move_is_promo(m) {
+        let pt = move_promo_pt(m)
+        if pt == PT_KNIGHT { b.push_byte(110u8) }
+        else if pt == PT_BISHOP { b.push_byte(98u8) }
+        else if pt == PT_ROOK { b.push_byte(114u8) }
+        else { b.push_byte(113u8) }
+    }
+    b.to_str() ?? "0000"
+}
+
+pub struct Zobrist {
+    pub psq: [u64; 768],
+    pub side: u64,
+    pub castle: [u64; 16],
+    pub ep: [u64; 65],
+}
+
+@overflow(wrap)
+pub fn Zobrist.init() -> Zobrist {
+    let seed: u64 = 0xc41a50a97f2e8b31u64
+    let psq: [u64; 768] = [0u64; 768]
+    for i in 0..768u64 {
+        psq[i] = splitmix64(mut seed)
+    }
+    let side = splitmix64(mut seed)
+    let castle: [u64; 16] = [0u64; 16]
+    for i in 0..16u64 {
+        castle[i] = splitmix64(mut seed)
+    }
+    let ep: [u64; 65] = [0u64; 65]
+    for i in 0..64u64 {
+        ep[i] = splitmix64(mut seed)
+    }
+    ep[64] = 0u64
+    Zobrist { psq, side, castle, ep }
+}
+
+pub const CASTLE_MASK: [u8; 64] = [
+    13u8, 15u8, 15u8, 15u8, 12u8, 15u8, 15u8, 14u8,
+    15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8,
+    15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8,
+    15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8,
+    15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8,
+    15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8,
+    15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8,
+     7u8, 15u8, 15u8, 15u8,  3u8, 15u8, 15u8, 11u8,
+]

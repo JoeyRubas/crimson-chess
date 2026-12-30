@@ -1,0 +1,484 @@
+namespace crimson
+
+pub const STARTPOS_FEN: str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+
+@derive(Copy)
+pub struct UndoInfo {
+    pub captured: u8,
+    pub castling: u8,
+    pub ep_sq: u8,
+    pub halfmove: u8,
+    pub hash: u64,
+    pub pawn_hash: u64,
+    pub non_pawn_hash_w: u64,
+    pub non_pawn_hash_b: u64,
+}
+
+pub struct Board {
+    pub pieces: [u64; 12],
+    pub occ: [u64; 3],        // 0 = White, 1 = Black, 2 = All
+    pub mailbox: [u8; 64],
+    pub king_sq: [u8; 2],
+    pub side: u8,
+    pub castling: u8,
+    pub ep_sq: u8,
+    pub halfmove: u8,
+    pub fullmove: u16,
+    pub hash: u64,
+    pub pawn_hash: u64,
+    pub non_pawn_hash: [u64; 2],
+    pub history: Vec<u64>,    // Zobrist hash history for repetition detection
+}
+
+pub fn Board.empty() -> Board {
+    Board {
+        pieces: [0u64; 12],
+        occ: [0u64; 3],
+        mailbox: [NO_PIECE; 64],
+        king_sq: [4u8, 60u8],
+        side: WHITE,
+        castling: 0u8,
+        ep_sq: NO_SQ,
+        halfmove: 0u8,
+        fullmove: 1u16,
+        hash: 0u64,
+        pawn_hash: 0u64,
+        non_pawn_hash: [0u64; 2],
+        history: Vec.with_capacity<u64>(512u64),
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+fn board_put_piece(mut b: Board, pc: u8, sq: u64, z: Zobrist) {
+    let bit = 1u64 << sq
+    let c = piece_color(pc).to_u64()
+    b.pieces[pc.to_u64()] |= bit
+    b.occ[c] |= bit
+    b.occ[2] |= bit
+    b.mailbox[sq] = pc
+    let k = z.psq[pc.to_u64() * 64u64 + sq]
+    b.hash ^= k
+    let pt = piece_type(pc)
+    if pt == PT_PAWN {
+        b.pawn_hash ^= k
+    } else {
+        b.non_pawn_hash[c] ^= k
+    }
+    if pt == PT_KING {
+        b.king_sq[c] = sq.to_u8()
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+fn board_remove_piece(mut b: Board, pc: u8, sq: u64, z: Zobrist) {
+    let bit = ~(1u64 << sq)
+    let c = piece_color(pc).to_u64()
+    b.pieces[pc.to_u64()] &= bit
+    b.occ[c] &= bit
+    b.occ[2] &= bit
+    b.mailbox[sq] = NO_PIECE
+    let k = z.psq[pc.to_u64() * 64u64 + sq]
+    b.hash ^= k
+    let pt = piece_type(pc)
+    if pt == PT_PAWN {
+        b.pawn_hash ^= k
+    } else {
+        b.non_pawn_hash[c] ^= k
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+fn board_move_piece(mut b: Board, pc: u8, from: u64, to: u64, z: Zobrist) {
+    let from_to = (1u64 << from) | (1u64 << to)
+    let c = piece_color(pc).to_u64()
+    b.pieces[pc.to_u64()] ^= from_to
+    b.occ[c] ^= from_to
+    b.occ[2] ^= from_to
+    b.mailbox[from] = NO_PIECE
+    b.mailbox[to] = pc
+    let k = z.psq[pc.to_u64() * 64u64 + from] ^ z.psq[pc.to_u64() * 64u64 + to]
+    b.hash ^= k
+    let pt = piece_type(pc)
+    if pt == PT_PAWN {
+        b.pawn_hash ^= k
+    } else {
+        b.non_pawn_hash[c] ^= k
+    }
+    if pt == PT_KING {
+        b.king_sq[c] = to.to_u8()
+    }
+}
+
+fn char_to_piece(ch: u8) -> u8 {
+    match ch {
+        80u8 => WP, // 'P'
+        78u8 => WN, // 'N'
+        66u8 => WB, // 'B'
+        82u8 => WR, // 'R'
+        81u8 => WQ, // 'Q'
+        75u8 => WK, // 'K'
+        112u8 => BP, // 'p'
+        110u8 => BN, // 'n'
+        98u8 => BB, // 'b'
+        114u8 => BR, // 'r'
+        113u8 => BQ, // 'q'
+        107u8 => BK, // 'k'
+        _ => NO_PIECE,
+    }
+}
+
+@overflow(wrap)
+pub fn Board.from_fen(fen: str, z: Zobrist) -> Board {
+    let b = Board.empty()
+    let parts = fen.trim().split(" ")
+    if parts.len() < 4u64 {
+        return b
+    }
+
+    // 1. Piece placement
+    let placement: [u8] = parts[0]
+    let r: u64 = 7u64
+    let f: u64 = 0u64
+    for i in 0..placement.len() {
+        let ch = placement[i]
+        if ch == 47u8 { // '/'
+            if r > 0u64 { r -= 1u64 }
+            f = 0u64
+        } else if ch >= 49u8 && ch <= 56u8 { // '1'..'8'
+            f += (ch - 48u8).to_u64()
+        } else {
+            let pc = char_to_piece(ch)
+            if pc != NO_PIECE && f < 8u64 {
+                board_put_piece(mut b, pc, r * 8u64 + f, z)
+                f += 1u64
+            }
+        }
+    }
+
+    // 2. Side to move
+    if parts[1] == "b" {
+        b.side = BLACK
+        b.hash ^= z.side
+    } else {
+        b.side = WHITE
+    }
+
+    // 3. Castling
+    let cast: [u8] = parts[2]
+    for i in 0..cast.len() {
+        let ch = cast[i]
+        if ch == 75u8 { b.castling |= CASTLE_WK }
+        else if ch == 81u8 { b.castling |= CASTLE_WQ }
+        else if ch == 107u8 { b.castling |= CASTLE_BK }
+        else if ch == 113u8 { b.castling |= CASTLE_BQ }
+    }
+    b.hash ^= z.castle[b.castling.to_u64()]
+
+    // 4. En passant
+    let ep_s: [u8] = parts[3]
+    if ep_s.len() == 2u64 && ep_s[0] >= 97u8 && ep_s[0] <= 104u8 && ep_s[1] >= 49u8 && ep_s[1] <= 56u8 {
+        let ef = (ep_s[0] - 97u8).to_u64()
+        let er = (ep_s[1] - 49u8).to_u64()
+        b.ep_sq = (er * 8u64 + ef).to_u8()
+        b.hash ^= z.ep[b.ep_sq.to_u64()]
+    }
+
+    // 5. Halfmove & fullmove
+    if parts.len() >= 5u64 {
+        b.halfmove = (std.num.parse_u64(parts[4]) ?? 0u64).to_u8()
+    }
+    if parts.len() >= 6u64 {
+        b.fullmove = (std.num.parse_u64(parts[5]) ?? 1u64).to_u16()
+    }
+
+    b.history.clear()
+    b.history.push(b.hash)
+    b
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Board.do_move(mut b: Board, m: u32, z: Zobrist) -> UndoInfo {
+    let undo = UndoInfo {
+        captured: NO_PIECE,
+        castling: b.castling,
+        ep_sq: b.ep_sq,
+        halfmove: b.halfmove,
+        hash: b.hash,
+        pawn_hash: b.pawn_hash,
+        non_pawn_hash_w: b.non_pawn_hash[0],
+        non_pawn_hash_b: b.non_pawn_hash[1],
+    }
+
+    let us = b.side
+    let them = us ^ 1u8
+    let from = move_from(m)
+    let to = move_to(m)
+    let flag = move_flag(m)
+    let pc = b.mailbox[from]
+    let pt = piece_type(pc)
+
+    // Remove old ep and castling hash
+    if b.ep_sq != NO_SQ {
+        b.hash ^= z.ep[b.ep_sq.to_u64()]
+        b.ep_sq = NO_SQ
+    }
+    b.hash ^= z.castle[b.castling.to_u64()]
+
+    b.halfmove += 1u8
+    if pt == PT_PAWN {
+        b.halfmove = 0u8
+    }
+
+    // Handle capture
+    if (flag & 4u32) != 0u32 {
+        b.halfmove = 0u8
+        if flag == MF_EP {
+            let cap_sq = if us == WHITE { to - 8u64 } else { to + 8u64 }
+            let cap_pc = piece_of(them, PT_PAWN)
+            undo.captured = cap_pc
+            board_remove_piece(mut b, cap_pc, cap_sq, z)
+        } else {
+            let cap_pc = b.mailbox[to]
+            undo.captured = cap_pc
+            board_remove_piece(mut b, cap_pc, to, z)
+        }
+    }
+
+    // Move or promote piece
+    if (flag & 8u32) != 0u32 {
+        board_remove_piece(mut b, pc, from, z)
+        let promo_pc = piece_of(us, move_promo_pt(m))
+        board_put_piece(mut b, promo_pc, to, z)
+    } else {
+        board_move_piece(mut b, pc, from, to, z)
+        if flag == MF_DOUBLE_PUSH {
+            let ep = if us == WHITE { from + 8u64 } else { from - 8u64 }
+            b.ep_sq = ep.to_u8()
+            b.hash ^= z.ep[ep]
+        } else if flag == MF_CASTLE_K {
+            let rk = piece_of(us, PT_ROOK)
+            if us == WHITE {
+                board_move_piece(mut b, rk, 7u64, 5u64, z)
+            } else {
+                board_move_piece(mut b, rk, 63u64, 61u64, z)
+            }
+        } else if flag == MF_CASTLE_Q {
+            let rk = piece_of(us, PT_ROOK)
+            if us == WHITE {
+                board_move_piece(mut b, rk, 0u64, 3u64, z)
+            } else {
+                board_move_piece(mut b, rk, 56u64, 59u64, z)
+            }
+        }
+    }
+
+    b.castling &= CASTLE_MASK[from] & CASTLE_MASK[to]
+    b.hash ^= z.castle[b.castling.to_u64()]
+    b.side = them
+    b.hash ^= z.side
+    if us == BLACK {
+        b.fullmove += 1u16
+    }
+    b.history.push(b.hash)
+    undo
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Board.undo_move(mut b: Board, m: u32, undo: UndoInfo) {
+    let _ = b.history.pop() ?? 0u64
+    let them = b.side
+    let us = them ^ 1u8
+    b.side = us
+    if us == BLACK {
+        b.fullmove -= 1u16
+    }
+
+    let from = move_from(m)
+    let to = move_to(m)
+    let flag = move_flag(m)
+    let c = us.to_u64()
+
+    if (flag & 8u32) != 0u32 {
+        // Undo promotion: remove promoted piece on to, restore pawn on from
+        let promo_pc = b.mailbox[to]
+        let to_mask = ~(1u64 << to)
+        b.pieces[promo_pc.to_u64()] &= to_mask
+        b.occ[c] &= to_mask
+        b.occ[2] &= to_mask
+        b.mailbox[to] = NO_PIECE
+
+        let pawn = piece_of(us, PT_PAWN)
+        let from_bit = 1u64 << from
+        b.pieces[pawn.to_u64()] |= from_bit
+        b.occ[c] |= from_bit
+        b.occ[2] |= from_bit
+        b.mailbox[from] = pawn
+    } else {
+        let pc = b.mailbox[to]
+        let from_to = (1u64 << from) | (1u64 << to)
+        b.pieces[pc.to_u64()] ^= from_to
+        b.occ[c] ^= from_to
+        b.occ[2] ^= from_to
+        b.mailbox[to] = NO_PIECE
+        b.mailbox[from] = pc
+        if piece_type(pc) == PT_KING {
+            b.king_sq[c] = from.to_u8()
+        }
+
+        if flag == MF_CASTLE_K {
+            let rk = piece_of(us, PT_ROOK)
+            let r_from_to = if us == WHITE { (1u64 << 7u64) | (1u64 << 5u64) } else { (1u64 << 63u64) | (1u64 << 61u64) }
+            b.pieces[rk.to_u64()] ^= r_from_to
+            b.occ[c] ^= r_from_to
+            b.occ[2] ^= r_from_to
+            if us == WHITE {
+                b.mailbox[5] = NO_PIECE
+                b.mailbox[7] = rk
+            } else {
+                b.mailbox[61] = NO_PIECE
+                b.mailbox[63] = rk
+            }
+        } else if flag == MF_CASTLE_Q {
+            let rk = piece_of(us, PT_ROOK)
+            let r_from_to = if us == WHITE { (1u64 << 0u64) | (1u64 << 3u64) } else { (1u64 << 56u64) | (1u64 << 59u64) }
+            b.pieces[rk.to_u64()] ^= r_from_to
+            b.occ[c] ^= r_from_to
+            b.occ[2] ^= r_from_to
+            if us == WHITE {
+                b.mailbox[3] = NO_PIECE
+                b.mailbox[0] = rk
+            } else {
+                b.mailbox[59] = NO_PIECE
+                b.mailbox[56] = rk
+            }
+        }
+    }
+
+    // Restore captured piece
+    if undo.captured != NO_PIECE {
+        let cap_pc = undo.captured
+        let cap_sq = if flag == MF_EP {
+            if us == WHITE { to - 8u64 } else { to + 8u64 }
+        } else {
+            to
+        }
+        let cap_bit = 1u64 << cap_sq
+        let tc = them.to_u64()
+        b.pieces[cap_pc.to_u64()] |= cap_bit
+        b.occ[tc] |= cap_bit
+        b.occ[2] |= cap_bit
+        b.mailbox[cap_sq] = cap_pc
+    }
+
+    b.castling = undo.castling
+    b.ep_sq = undo.ep_sq
+    b.halfmove = undo.halfmove
+    b.hash = undo.hash
+    b.pawn_hash = undo.pawn_hash
+    b.non_pawn_hash[0] = undo.non_pawn_hash_w
+    b.non_pawn_hash[1] = undo.non_pawn_hash_b
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Board.do_null_move(mut b: Board, z: Zobrist) -> u8 {
+    let old_ep = b.ep_sq
+    if b.ep_sq != NO_SQ {
+        b.hash ^= z.ep[b.ep_sq.to_u64()]
+        b.ep_sq = NO_SQ
+    }
+    b.side ^= 1u8
+    b.hash ^= z.side
+    b.history.push(b.hash)
+    old_ep
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Board.undo_null_move(mut b: Board, old_ep: u8, z: Zobrist) {
+    let _ = b.history.pop() ?? 0u64
+    b.side ^= 1u8
+    b.hash ^= z.side
+    if old_ep != NO_SQ {
+        b.ep_sq = old_ep
+        b.hash ^= z.ep[old_ep.to_u64()]
+    }
+}
+
+@inline(always)
+pub fn Board.is_sq_attacked_occ(b: Board, by_color: u8, sq: u64, occ: u64, att: AttackTables) -> bool {
+    let base = by_color.to_u64() * 6u64
+    // Pawn attacks: square sq is attacked by `by_color` pawn if `(by_color^1)` pawn from sq hits `by_color` pawn
+    if (att.pawn_attacks(by_color ^ 1u8, sq) & b.pieces[base + PT_PAWN.to_u64()]) != 0u64 { return true }
+    if (att.knight[sq] & b.pieces[base + PT_KNIGHT.to_u64()]) != 0u64 { return true }
+    if (att.king[sq] & b.pieces[base + PT_KING.to_u64()]) != 0u64 { return true }
+    let bq = b.pieces[base + PT_BISHOP.to_u64()] | b.pieces[base + PT_QUEEN.to_u64()]
+    if (att.bishop_attacks(sq, occ) & bq) != 0u64 { return true }
+    let rq = b.pieces[base + PT_ROOK.to_u64()] | b.pieces[base + PT_QUEEN.to_u64()]
+    if (att.rook_attacks(sq, occ) & rq) != 0u64 { return true }
+    false
+}
+
+@inline(always)
+pub fn Board.is_sq_attacked(b: Board, by_color: u8, sq: u64, att: AttackTables) -> bool {
+    b.is_sq_attacked_occ(by_color, sq, b.occ[2], att)
+}
+
+@inline(always)
+pub fn Board.in_check(b: Board, att: AttackTables) -> bool {
+    b.is_sq_attacked(b.side ^ 1u8, b.king_sq[b.side.to_u64()].to_u64(), att)
+}
+
+@inline(always)
+pub fn Board.has_non_pawn_material(b: Board, color: u8) -> bool {
+    let base = color.to_u64() * 6u64
+    (b.pieces[base + 1u64] | b.pieces[base + 2u64] | b.pieces[base + 3u64] | b.pieces[base + 4u64]) != 0u64
+}
+
+pub fn Board.is_repetition_or_50(b: Board) -> bool {
+    if b.halfmove >= 100u8 {
+        return true
+    }
+    let n = b.history.len()
+    if n < 5u64 {
+        return false
+    }
+    let hm = b.halfmove.to_u64()
+    let min_idx = if n - 1u64 > hm { n - 1u64 - hm } else { 0u64 }
+    let cur = b.hash
+    let i = n - 3u64
+    while true {
+        if b.history[i] == cur {
+            return true
+        }
+        if i < min_idx + 2u64 {
+            break
+        }
+        i -= 2u64
+    }
+    false
+}
+
+pub fn Board.is_insufficient_material(b: Board) -> bool {
+    if (b.pieces[WP.to_u64()] | b.pieces[BP.to_u64()] | b.pieces[WR.to_u64()] | b.pieces[BR.to_u64()] | b.pieces[WQ.to_u64()] | b.pieces[BQ.to_u64()]) != 0u64 {
+        return false
+    }
+    let minors = (b.pieces[WN.to_u64()] | b.pieces[BN.to_u64()] | b.pieces[WB.to_u64()] | b.pieces[BB.to_u64()]).popcount()
+    minors <= 1u64
+}
+
+@inline(always)
+pub fn Board.attackers_to(b: Board, sq: u64, occ: u64, att: AttackTables) -> u64 {
+    let w_p = att.pawn_attacks(BLACK, sq) & b.pieces[WP.to_u64()]
+    let b_p = att.pawn_attacks(WHITE, sq) & b.pieces[BP.to_u64()]
+    let n = att.knight[sq] & (b.pieces[WN.to_u64()] | b.pieces[BN.to_u64()])
+    let k = att.king[sq] & (b.pieces[WK.to_u64()] | b.pieces[BK.to_u64()])
+    let bq = att.bishop_attacks(sq, occ) & (b.pieces[WB.to_u64()] | b.pieces[BB.to_u64()] | b.pieces[WQ.to_u64()] | b.pieces[BQ.to_u64()])
+    let rq = att.rook_attacks(sq, occ) & (b.pieces[WR.to_u64()] | b.pieces[BR.to_u64()] | b.pieces[WQ.to_u64()] | b.pieces[BQ.to_u64()])
+    w_p | b_p | n | k | bq | rq
+}

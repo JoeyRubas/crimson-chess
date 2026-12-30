@@ -1,0 +1,224 @@
+namespace crimson
+
+// Original first-principles bootstrap evaluator (used ONLY to bootstrap Gen-0 self-play
+// before our neural network CrimsonNet takes over).
+// Also defines EvalOutput (score + volatility + latent feature vector for Insight #2 & #3).
+
+@derive(Copy)
+pub struct EvalOutput {
+    pub score: i32,         // side-to-move centipawns
+    pub volatility: i32,    // predicted evaluation uncertainty / sharpness (0..300 cp)
+}
+
+// First-principles MG/EG piece values
+const MG_VAL: [i32; 6] = [95i32, 315i32, 335i32, 505i32, 980i32, 0i32]
+const EG_VAL: [i32; 6] = [115i32, 295i32, 325i32, 545i32, 960i32, 0i32]
+const PHASE_W: [i32; 6] = [0i32, 1i32, 1i32, 2i32, 4i32, 0i32]
+
+// Simple first-principles rank/file positional bonuses (computed cleanly from geometry!)
+@inline(always)
+fn center_dist(sq: u64) -> i32 {
+    let r = rank_of(sq).to_i32()
+    let f = file_of(sq).to_i32()
+    let dr = if r < 4i32 { 3i32 - r } else { r - 4i32 }
+    let df = if f < 4i32 { 3i32 - f } else { f - 4i32 }
+    dr + df
+}
+
+@inline(always)
+fn rel_rank(color: u8, sq: u64) -> i32 {
+    let r = rank_of(sq).to_i32()
+    if color == WHITE { r } else { 7i32 - r }
+}
+
+@overflow(wrap)
+pub fn evaluate_bootstrap(b: Board, att: AttackTables) -> EvalOutput {
+    let mg: i32 = 0i32
+    let eg: i32 = 0i32
+    let phase: i32 = 0i32
+    let tension_count: i32 = 0i32
+
+    let all_occ = b.occ[2]
+    let wp = b.pieces[WP.to_u64()]
+    let bp = b.pieces[BP.to_u64()]
+
+    // Pawn attack maps (for tension + mobility exclusion)
+    let wp_att = ((wp & 0xfefefefefefefefeu64) << 7u64) | ((wp & 0x7f7f7f7f7f7f7f7fu64) << 9u64)
+    let bp_att = ((bp & 0xfefefefefefefefeu64) >> 9u64) | ((bp & 0x7f7f7f7f7f7f7f7fu64) >> 7u64)
+
+    for color_u in 0..2u64 {
+        let c = color_u.to_u8()
+        let sign: i32 = if c == WHITE { 1i32 } else { -1i32 }
+        let base = color_u * 6u64
+        let my_p = if c == WHITE { wp } else { bp }
+        let opp_p = if c == WHITE { bp } else { wp }
+        let opp_p_att = if c == WHITE { bp_att } else { wp_att }
+        let my_occ = b.occ[color_u]
+        let opp_occ = b.occ[color_u ^ 1u64]
+        let opp_ksq = b.king_sq[color_u ^ 1u64].to_u64()
+        let opp_kring = att.king_ring[opp_ksq]
+
+        let c_mg: i32 = 0i32
+        let c_eg: i32 = 0i32
+        let king_attack_units: i32 = 0i32
+
+        // 1. Pawns
+        let pawns = b.pieces[base + PT_PAWN.to_u64()]
+        while pawns != 0u64 {
+            let sq = pop_lsb(mut pawns)
+            let rr = rel_rank(c, sq)
+            let f = file_of(sq)
+            c_mg += MG_VAL[0] + (rr - 1i32) * 5i32 - center_dist(sq) * 3i32
+            c_eg += EG_VAL[0] + (rr - 1i32) * 10i32
+
+            // Passed pawn
+            if (att.passed_mask[color_u * 64u64 + sq] & opp_p) == 0u64 {
+                let pbonus = (rr - 1i32) * (rr - 1i32) * 4i32
+                c_mg += pbonus / 2i32 + 10i32
+                c_eg += pbonus + 18i32
+                if rr >= 5i32 { tension_count += 2i32 }
+            }
+            // Isolated pawn
+            if (att.adj_file_mask[f] & my_p) == 0u64 {
+                c_mg -= 12i32
+                c_eg -= 14i32
+            }
+            // Doubled pawn
+            if ((att.file_mask[f] & my_p).popcount()) > 1u64 {
+                c_mg -= 10i32
+                c_eg -= 14i32
+            }
+            // Connected / defended pawn
+            if (att.pawn_attacks(c ^ 1u8, sq) & my_p) != 0u64 {
+                c_mg += 8i32
+                c_eg += 6i32
+            }
+        }
+
+        // 2. Knights
+        let knights = b.pieces[base + PT_KNIGHT.to_u64()]
+        while knights != 0u64 {
+            let sq = pop_lsb(mut knights)
+            phase += PHASE_W[1]
+            let cd = center_dist(sq)
+            c_mg += MG_VAL[1] + (6i32 - cd) * 6i32
+            c_eg += EG_VAL[1] + (6i32 - cd) * 4i32
+            let moves = att.knight[sq] & (~my_occ) & (~opp_p_att)
+            let mob = moves.popcount().to_i32()
+            c_mg += (mob - 4i32) * 4i32
+            c_eg += (mob - 4i32) * 4i32
+            if (att.knight[sq] & opp_kring) != 0u64 {
+                king_attack_units += 2i32
+            }
+            if (att.knight[sq] & opp_occ) != 0u64 {
+                tension_count += 1i32
+            }
+        }
+
+        // 3. Bishops
+        let bishops = b.pieces[base + PT_BISHOP.to_u64()]
+        if bishops.popcount() >= 2u64 {
+            c_mg += 32i32
+            c_eg += 48i32
+        }
+        while bishops != 0u64 {
+            let sq = pop_lsb(mut bishops)
+            phase += PHASE_W[2]
+            let cd = center_dist(sq)
+            c_mg += MG_VAL[2] + (6i32 - cd) * 4i32
+            c_eg += EG_VAL[2] + (6i32 - cd) * 3i32
+            let rays = att.bishop_attacks(sq, all_occ)
+            let mob = (rays & (~my_occ) & (~opp_p_att)).popcount().to_i32()
+            c_mg += (mob - 6i32) * 4i32
+            c_eg += (mob - 6i32) * 4i32
+            if (rays & opp_kring) != 0u64 {
+                king_attack_units += 2i32
+            }
+            if (rays & opp_occ) != 0u64 {
+                tension_count += 1i32
+            }
+        }
+
+        // 4. Rooks
+        let rooks = b.pieces[base + PT_ROOK.to_u64()]
+        while rooks != 0u64 {
+            let sq = pop_lsb(mut rooks)
+            phase += PHASE_W[3]
+            let f = file_of(sq)
+            let rr = rel_rank(c, sq)
+            c_mg += MG_VAL[3]
+            c_eg += EG_VAL[3]
+            if (att.file_mask[f] & my_p) == 0u64 {
+                if (att.file_mask[f] & opp_p) == 0u64 {
+                    c_mg += 22i32
+                    c_eg += 12i32
+                } else {
+                    c_mg += 11i32
+                    c_eg += 6i32
+                }
+            }
+            if rr == 6i32 {
+                c_mg += 20i32
+                c_eg += 28i32
+            }
+            let rays = att.rook_attacks(sq, all_occ)
+            let mob = (rays & (~my_occ)).popcount().to_i32()
+            c_mg += (mob - 7i32) * 2i32
+            c_eg += (mob - 7i32) * 3i32
+            if (rays & opp_kring) != 0u64 {
+                king_attack_units += 3i32
+            }
+        }
+
+        // 5. Queens
+        let queens = b.pieces[base + PT_QUEEN.to_u64()]
+        while queens != 0u64 {
+            let sq = pop_lsb(mut queens)
+            phase += PHASE_W[4]
+            c_mg += MG_VAL[4]
+            c_eg += EG_VAL[4]
+            let rays = att.queen_attacks(sq, all_occ)
+            let mob = (rays & (~my_occ)).popcount().to_i32()
+            c_mg += (mob - 14i32) * 1i32
+            c_eg += (mob - 14i32) * 2i32
+            if (rays & opp_kring) != 0u64 {
+                king_attack_units += 5i32
+            }
+        }
+
+        // 6. King safety (MG: sheltered on back rank away from center; EG: active in center!)
+        let ksq = b.king_sq[color_u].to_u64()
+        let krr = rel_rank(c, ksq)
+        let kf = file_of(ksq)
+        let kcd = center_dist(ksq)
+        c_mg += -krr * 18i32 + (if kf <= 2u64 || kf >= 5u64 { 20i32 } else { -15i32 })
+        c_eg += (6i32 - kcd) * 9i32
+
+        // Pawn shield in front of king (MG)
+        if krr <= 1i32 {
+            let shield_rank = if c == WHITE { rank_of(ksq) + 1u64 } else { rank_of(ksq) - 1u64 }
+            let shield_mask = (att.file_mask[kf] | att.adj_file_mask[kf]) & (0xffu64 << (shield_rank * 8u64))
+            let shield_cnt = (shield_mask & my_p).popcount().to_i32()
+            c_mg += shield_cnt * 12i32
+        }
+
+        // King attack bonus (nonlinear scaling)
+        if king_attack_units >= 4i32 {
+            c_mg += king_attack_units * king_attack_units * 2i32
+            tension_count += king_attack_units
+        }
+
+        mg += sign * c_mg
+        eg += sign * c_eg
+    }
+
+    let clamped_phase = if phase > 24i32 { 24i32 } else { phase }
+    let tapered = (mg * clamped_phase + eg * (24i32 - clamped_phase)) / 24i32
+    let tempo: i32 = 14i32
+    let stm_score = (if b.side == WHITE { tapered } else { -tapered }) + tempo
+
+    // Rough heuristic volatility estimate for bootstrap mode (replaced by Neural Volatility Head in NNUE!)
+    let vol = std.num.clamp<i32>(20i32 + tension_count * 10i32 + clamped_phase * 2i32, 15i32, 220i32)
+
+    EvalOutput { score: stm_score, volatility: vol }
+}

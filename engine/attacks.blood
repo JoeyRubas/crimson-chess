@@ -1,0 +1,321 @@
+namespace crimson
+
+// Precomputed attack tables + self-generated plain magic bitboards.
+// 100% original, zero copied magic tables: magics are discovered on startup
+// via our own splitmix64 PRNG search (~2 ms).
+
+@derive(Copy)
+pub struct MagicEntry {
+    pub mask: u64,
+    pub magic: u64,
+    pub offset: u32,
+    pub shift: u8,
+}
+
+pub struct AttackTables {
+    pub knight: [u64; 64],
+    pub king: [u64; 64],
+    pub pawn_att: [u64; 128],     // [color * 64 + sq]
+    pub between: [u64; 4096],     // [sq1 * 64 + sq2] exclusive of endpoints
+    pub line: [u64; 4096],        // [sq1 * 64 + sq2] full ray line through sq1, sq2
+    pub rook_magics: [MagicEntry; 64],
+    pub bishop_magics: [MagicEntry; 64],
+    pub rook_table: Vec<u64>,
+    pub bishop_table: Vec<u64>,
+    pub passed_mask: [u64; 128],  // [color * 64 + sq]
+    pub file_mask: [u64; 8],
+    pub adj_file_mask: [u64; 8],
+    pub king_ring: [u64; 64],
+}
+
+@overflow(wrap)
+fn rook_mask_calc(sq: u64) -> u64 {
+    let r = rank_of(sq)
+    let f = file_of(sq)
+    let m: u64 = 0u64
+    for rr in (r + 1u64)..7u64 { m |= 1u64 << (rr * 8u64 + f) }
+    if r > 1u64 {
+        for rr in 1u64..r { m |= 1u64 << (rr * 8u64 + f) }
+    }
+    for ff in (f + 1u64)..7u64 { m |= 1u64 << (r * 8u64 + ff) }
+    if f > 1u64 {
+        for ff in 1u64..f { m |= 1u64 << (r * 8u64 + ff) }
+    }
+    m
+}
+
+@overflow(wrap)
+fn bishop_mask_calc(sq: u64) -> u64 {
+    let r = rank_of(sq).to_i64()
+    let f = file_of(sq).to_i64()
+    let m: u64 = 0u64
+    let dirs: [(i64, i64); 4] = [(1i64, 1i64), (1i64, -1i64), (-1i64, 1i64), (-1i64, -1i64)]
+    for d in dirs {
+        let rr = r + d.0
+        let ff = f + d.1
+        while rr >= 1i64 && rr <= 6i64 && ff >= 1i64 && ff <= 6i64 {
+            m |= 1u64 << (rr.to_u64() * 8u64 + ff.to_u64())
+            rr += d.0
+            ff += d.1
+        }
+    }
+    m
+}
+
+@overflow(wrap)
+fn rook_attacks_slow(sq: u64, occ: u64) -> u64 {
+    let r = rank_of(sq).to_i64()
+    let f = file_of(sq).to_i64()
+    let att: u64 = 0u64
+    let dirs: [(i64, i64); 4] = [(1i64, 0i64), (-1i64, 0i64), (0i64, 1i64), (0i64, -1i64)]
+    for d in dirs {
+        let rr = r + d.0
+        let ff = f + d.1
+        while rr >= 0i64 && rr <= 7i64 && ff >= 0i64 && ff <= 7i64 {
+            let bit = 1u64 << (rr.to_u64() * 8u64 + ff.to_u64())
+            att |= bit
+            if (occ & bit) != 0u64 { break }
+            rr += d.0
+            ff += d.1
+        }
+    }
+    att
+}
+
+@overflow(wrap)
+fn bishop_attacks_slow(sq: u64, occ: u64) -> u64 {
+    let r = rank_of(sq).to_i64()
+    let f = file_of(sq).to_i64()
+    let att: u64 = 0u64
+    let dirs: [(i64, i64); 4] = [(1i64, 1i64), (1i64, -1i64), (-1i64, 1i64), (-1i64, -1i64)]
+    for d in dirs {
+        let rr = r + d.0
+        let ff = f + d.1
+        while rr >= 0i64 && rr <= 7i64 && ff >= 0i64 && ff <= 7i64 {
+            let bit = 1u64 << (rr.to_u64() * 8u64 + ff.to_u64())
+            att |= bit
+            if (occ & bit) != 0u64 { break }
+            rr += d.0
+            ff += d.1
+        }
+    }
+    att
+}
+
+@overflow(wrap)
+fn find_magic_for_sq(
+    sq: u64,
+    is_rook: bool,
+    mut rng: u64,
+    mut table: Vec<u64>,
+) -> MagicEntry {
+    let mask = if is_rook { rook_mask_calc(sq) } else { bishop_mask_calc(sq) }
+    let bits = mask.popcount()
+    let count = 1u64 << bits
+    let shift = (64u64 - bits).to_u8()
+
+    let occs = Vec.filled<u64>(count, 0u64)
+    let atts = Vec.filled<u64>(count, 0u64)
+    let sub: u64 = 0u64
+    for i in 0..count {
+        occs[i] = sub
+        atts[i] = if is_rook { rook_attacks_slow(sq, sub) } else { bishop_attacks_slow(sq, sub) }
+        sub = (sub - mask) & mask
+    }
+
+    let used = Vec.filled<u64>(count, 0u64)
+    let stamp = Vec.filled<u32>(count, 0u32)
+    let epoch: u32 = 0u32
+    let found_magic: u64 = 0u64
+
+    while true {
+        let cand = splitmix64(mut rng) & splitmix64(mut rng) & splitmix64(mut rng)
+        if (((mask * cand) & 0xff00000000000000u64).popcount()) < 6u64 {
+            continue
+        }
+        epoch += 1u32
+        let ok = true
+        for i in 0..count {
+            let idx = (occs[i] * cand) >> shift.to_u64()
+            if stamp[idx] != epoch {
+                stamp[idx] = epoch
+                used[idx] = atts[i]
+            } else if used[idx] != atts[i] {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            found_magic = cand
+            break
+        }
+    }
+
+    let offset = table.len().to_u32()
+    for i in 0..count {
+        table.push(used[i])
+    }
+    MagicEntry { mask, magic: found_magic, offset, shift }
+}
+
+@overflow(wrap)
+pub fn AttackTables.init() -> AttackTables {
+    let knight: [u64; 64] = [0u64; 64]
+    let king: [u64; 64] = [0u64; 64]
+    let pawn_att: [u64; 128] = [0u64; 128]
+    let king_ring: [u64; 64] = [0u64; 64]
+
+    let k_dirs: [(i64, i64); 8] = [
+        (-2i64, -1i64), (-2i64, 1i64), (-1i64, -2i64), (-1i64, 2i64),
+        (1i64, -2i64), (1i64, 2i64), (2i64, -1i64), (2i64, 1i64),
+    ]
+    let kg_dirs: [(i64, i64); 8] = [
+        (-1i64, -1i64), (-1i64, 0i64), (-1i64, 1i64), (0i64, -1i64),
+        (0i64, 1i64), (1i64, -1i64), (1i64, 0i64), (1i64, 1i64),
+    ]
+
+    for sq in 0..64u64 {
+        let r = rank_of(sq).to_i64()
+        let f = file_of(sq).to_i64()
+
+        let kb: u64 = 0u64
+        for d in k_dirs {
+            let rr = r + d.0
+            let ff = f + d.1
+            if rr >= 0i64 && rr < 8i64 && ff >= 0i64 && ff < 8i64 {
+                kb |= 1u64 << (rr.to_u64() * 8u64 + ff.to_u64())
+            }
+        }
+        knight[sq] = kb
+
+        let kgb: u64 = 0u64
+        for d in kg_dirs {
+            let rr = r + d.0
+            let ff = f + d.1
+            if rr >= 0i64 && rr < 8i64 && ff >= 0i64 && ff < 8i64 {
+                kgb |= 1u64 << (rr.to_u64() * 8u64 + ff.to_u64())
+            }
+        }
+        king[sq] = kgb
+        king_ring[sq] = kgb | (1u64 << sq)
+
+        // White pawn attacks
+        let wp: u64 = 0u64
+        if r < 7i64 {
+            if f > 0i64 { wp |= 1u64 << ((r + 1i64).to_u64() * 8u64 + (f - 1i64).to_u64()) }
+            if f < 7i64 { wp |= 1u64 << ((r + 1i64).to_u64() * 8u64 + (f + 1i64).to_u64()) }
+        }
+        pawn_att[sq] = wp
+
+        // Black pawn attacks
+        let bp: u64 = 0u64
+        if r > 0i64 {
+            if f > 0i64 { bp |= 1u64 << ((r - 1i64).to_u64() * 8u64 + (f - 1i64).to_u64()) }
+            if f < 7i64 { bp |= 1u64 << ((r - 1i64).to_u64() * 8u64 + (f + 1i64).to_u64()) }
+        }
+        pawn_att[64u64 + sq] = bp
+    }
+
+    // File and passed pawn masks
+    let file_mask: [u64; 8] = [0u64; 8]
+    let adj_file_mask: [u64; 8] = [0u64; 8]
+    for f in 0..8u64 {
+        file_mask[f] = 0x0101010101010101u64 << f
+    }
+    for f in 0..8u64 {
+        let a: u64 = 0u64
+        if f > 0u64 { a |= file_mask[f - 1u64] }
+        if f < 7u64 { a |= file_mask[f + 1u64] }
+        adj_file_mask[f] = a
+    }
+
+    let passed_mask: [u64; 128] = [0u64; 128]
+    for sq in 0..64u64 {
+        let r = rank_of(sq)
+        let f = file_of(sq)
+        let span = file_mask[f] | adj_file_mask[f]
+        let wf: u64 = 0u64
+        for rr in (r + 1u64)..8u64 { wf |= 0xffu64 << (rr * 8u64) }
+        passed_mask[sq] = span & wf
+
+        let bf: u64 = 0u64
+        for rr in 0..r { bf |= 0xffu64 << (rr * 8u64) }
+        passed_mask[64u64 + sq] = span & bf
+    }
+
+    // Between and Line tables
+    let between: [u64; 4096] = [0u64; 4096]
+    let line: [u64; 4096] = [0u64; 4096]
+    for s1 in 0..64u64 {
+        let r1 = rook_attacks_slow(s1, 0u64)
+        let b1 = bishop_attacks_slow(s1, 0u64)
+        for s2 in 0..64u64 {
+            if s1 == s2 { continue }
+            let bit1 = 1u64 << s1
+            let bit2 = 1u64 << s2
+            if (r1 & bit2) != 0u64 {
+                line[s1 * 64u64 + s2] = (r1 & rook_attacks_slow(s2, 0u64)) | bit1 | bit2
+                between[s1 * 64u64 + s2] = rook_attacks_slow(s1, bit2) & rook_attacks_slow(s2, bit1)
+            } else if (b1 & bit2) != 0u64 {
+                line[s1 * 64u64 + s2] = (b1 & bishop_attacks_slow(s2, 0u64)) | bit1 | bit2
+                between[s1 * 64u64 + s2] = bishop_attacks_slow(s1, bit2) & bishop_attacks_slow(s2, bit1)
+            }
+        }
+    }
+
+    // Self-generate magic bitboards
+    let rng: u64 = 0x51a9d73f8c2b4e17u64
+    let rook_table = Vec.with_capacity<u64>(102400u64)
+    let bishop_table = Vec.with_capacity<u64>(5248u64)
+    let empty_m = MagicEntry { mask: 0u64, magic: 0u64, offset: 0u32, shift: 64u8 }
+    let rook_magics: [MagicEntry; 64] = [empty_m; 64]
+    let bishop_magics: [MagicEntry; 64] = [empty_m; 64]
+
+    for sq in 0..64u64 {
+        rook_magics[sq] = find_magic_for_sq(sq, true, mut rng, mut rook_table)
+        bishop_magics[sq] = find_magic_for_sq(sq, false, mut rng, mut bishop_table)
+    }
+
+    AttackTables {
+        knight,
+        king,
+        pawn_att,
+        between,
+        line,
+        rook_magics,
+        bishop_magics,
+        rook_table,
+        bishop_table,
+        passed_mask,
+        file_mask,
+        adj_file_mask,
+        king_ring,
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn AttackTables.rook_attacks(t: AttackTables, sq: u64, occ: u64) -> u64 {
+    let m = t.rook_magics[sq]
+    let idx = m.offset.to_u64() + (((occ & m.mask) * m.magic) >> m.shift.to_u64())
+    t.rook_table[idx]
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn AttackTables.bishop_attacks(t: AttackTables, sq: u64, occ: u64) -> u64 {
+    let m = t.bishop_magics[sq]
+    let idx = m.offset.to_u64() + (((occ & m.mask) * m.magic) >> m.shift.to_u64())
+    t.bishop_table[idx]
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn AttackTables.queen_attacks(t: AttackTables, sq: u64, occ: u64) -> u64 {
+    t.rook_attacks(sq, occ) | t.bishop_attacks(sq, occ)
+}
+
+@inline(always)
+pub fn AttackTables.pawn_attacks(t: AttackTables, color: u8, sq: u64) -> u64 {
+    t.pawn_att[color.to_u64() * 64u64 + sq]
+}

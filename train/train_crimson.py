@@ -1,0 +1,457 @@
+#!/usr/bin/env python3
+"""
+CrimsonNet v2 Multi-Head GPU Trainer (PyTorch MPS on Apple M5 / CUDA on RunPod).
+Matches Blood's pure i16x8.madd wide value path + main-search auxiliary L2 heads (CRMN0002).
+Uses Factorized Feature Transformer + weighted multi-generation replay + unseen-game val split.
+"""
+
+import argparse
+import ctypes
+import glob
+import os
+import struct
+import time
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+FT_BUCKETS = 8
+FT_SHARED = 768
+FT_IN = 6144
+FT_OUT = 512
+HALF = 256
+L1_IN = 768
+L1_DEEP = 256
+L2 = 16
+TENSION_IN = 96
+OUT_BUCKETS = 8
+REC_SIZE = 52
+EVAL_SCALE = 400.0
+
+
+def load_c_decoder():
+    so_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "libloader.so")
+    lib = ctypes.CDLL(so_path)
+    lib.decode_batch.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    return lib
+
+
+class CrimsonNetV2(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.ft_shared = nn.EmbeddingBag(FT_SHARED + 1, FT_OUT, mode="sum", padding_idx=FT_SHARED)
+        self.ft_delta = nn.EmbeddingBag(FT_IN + 1, FT_OUT, mode="sum", padding_idx=FT_IN)
+        nn.init.normal_(self.ft_shared.weight, mean=0.0, std=0.035)
+        nn.init.zeros_(self.ft_delta.weight)
+        with torch.no_grad():
+            self.ft_shared.weight[FT_SHARED].zero_()
+            self.ft_delta.weight[FT_IN].zero_()
+        self.ft_b = nn.Parameter(torch.zeros(FT_OUT))
+
+        # Wide direct Value Path (768 -> 8 buckets, factorized shared + delta)
+        self.out_shared = nn.Parameter(torch.randn(L1_IN) * 0.03)
+        self.out_delta = nn.Parameter(torch.zeros(OUT_BUCKETS, L1_IN))
+        self.out_b = nn.Parameter(torch.zeros(OUT_BUCKETS))
+
+        # Insight #1: Direct Tactical Tension Value Path (96 -> 8 buckets, factorized shared + delta)
+        self.ten_val_shared = nn.Parameter(torch.randn(TENSION_IN) * 0.03)
+        self.ten_val_delta = nn.Parameter(torch.zeros(OUT_BUCKETS, TENSION_IN))
+
+        # Main-search Auxiliary L2 (256 cross-bilinear + 96 tension -> 16)
+        self.l1_w = nn.Parameter(torch.randn(L2, L1_DEEP) * 0.04)
+        self.l1_b = nn.Parameter(torch.zeros(L2))
+        self.tension_l2_w = nn.Parameter(torch.randn(TENSION_IN, L2) * 0.04)
+
+        # Aux value probe (trains L2 latent space z2 to represent value residuals for Insight #3!)
+        self.aux_val_w = nn.Parameter(torch.randn(L2) * 0.05)
+
+        # Insight #2: Epistemic Volatility Head (16 -> 1)
+        self.vol_w = nn.Parameter(torch.randn(L2) * 0.04)
+        self.vol_b = nn.Parameter(torch.tensor(0.60))
+
+        # Insight #4: Factorized Bilinear Policy Head (16 -> 64 from, 64 to)
+        self.pol_from_w = nn.Parameter(torch.randn(L2, 64) * 0.08)
+        self.pol_from_b = nn.Parameter(torch.zeros(64))
+        self.pol_to_w = nn.Parameter(torch.randn(L2, 64) * 0.08)
+        self.pol_to_b = nn.Parameter(torch.zeros(64))
+
+    def _embed_sum(self, idx):
+        is_pad = (idx == FT_IN)
+        shared_idx = torch.where(is_pad, torch.full_like(idx, FT_SHARED), idx % FT_SHARED)
+        return self.ft_shared(shared_idx) + self.ft_delta(idx) + self.ft_b
+
+    def forward(self, stm_idx, ntm_idx, tension, bucket):
+        acc_stm = self._embed_sum(stm_idx)
+        acc_ntm = self._embed_sum(ntm_idx)
+
+        c_stm = torch.clamp(acc_stm, 0.0, 1.0)
+        c_ntm = torch.clamp(acc_ntm, 0.0, 1.0)
+
+        # Self-SCReLU (0..256) + Insight #5 Cross-Perspective Bilinear Gating (256..512)
+        s_stm = c_stm[:, :HALF] * c_stm[:, :HALF]
+        s_ntm = c_ntm[:, :HALF] * c_ntm[:, :HALF]
+        x_cross = c_stm[:, HALF:] * c_ntm[:, HALF:]
+        act1 = torch.cat([s_stm, s_ntm, x_cross], dim=1)
+
+        # Wide direct Value + Direct Tactical Tension Value (exact match to i16x8.madd path!)
+        eff_out_w = self.out_shared.unsqueeze(0) + self.out_delta
+        eff_tv_w = self.ten_val_shared.unsqueeze(0) + self.ten_val_delta
+        val_raw = (act1 * eff_out_w[bucket]).sum(dim=1) + self.out_b[bucket] + (tension * eff_tv_w[bucket]).sum(dim=1)
+
+        # Main-search Auxiliary L2 (uses STM's spatial c_stm[0..256] + Tension -> sharp Policy & Volatility!)
+        z2_pre = F.linear(c_stm[:, :HALF].detach(), self.l1_w, self.l1_b) + (tension @ self.tension_l2_w)
+        z2 = torch.clamp(z2_pre, 0.0, 1.0)
+
+        aux_val = (z2 * self.aux_val_w).sum(dim=1)
+        vol_pred = F.linear(z2, self.vol_w.unsqueeze(0), self.vol_b.unsqueeze(0)).squeeze(-1)
+        pol_from = z2 @ self.pol_from_w + self.pol_from_b
+        pol_to = z2 @ self.pol_to_w + self.pol_to_b
+
+        return val_raw, aux_val, vol_pred, pol_from, pol_to
+
+    @torch.no_grad()
+    def clamp_weights_(self):
+        self.ft_shared.weight.clamp_(-1.60, 1.60)
+        self.ft_delta.weight.clamp_(-0.38, 0.38)
+        self.ft_shared.weight[FT_SHARED].zero_()
+        self.ft_delta.weight[FT_IN].zero_()
+        self.ft_b.clamp_(-1.98, 1.98)
+        # out_w folded must stay in [-1.98, +1.98] so QB=64 -> [-127, +127] (zero i16x8 overflow!)
+        self.out_shared.clamp_(-1.55, 1.55)
+        self.out_delta.clamp_(-0.43, 0.43)
+        self.ten_val_shared.clamp_(-4.0, 4.0)
+        self.ten_val_delta.clamp_(-1.5, 1.5)
+        self.l1_w.clamp_(-1.98, 1.98)
+        self.tension_l2_w.clamp_(-8.0, 8.0)
+        self.vol_w.clamp_(-8.0, 8.0)
+        self.pol_from_w.clamp_(-7.9, 7.9)
+        self.pol_to_w.clamp_(-7.9, 7.9)
+
+    @torch.no_grad()
+    def export_cnn(self, path):
+        def q_i16(t, scale):
+            return np.clip(np.round(t.detach().cpu().numpy() * scale), -32767, 32767).astype("<i2")
+
+        def q_i16_clamp127(t, scale):
+            return np.clip(np.round(t.detach().cpu().numpy() * scale), -127, 127).astype("<i2")
+
+        def q_i8(t, scale):
+            return np.clip(np.round(t.detach().cpu().numpy() * scale), -127, 127).astype("i1")
+
+        def q_i32(t, scale):
+            return np.clip(np.round(t.detach().cpu().numpy() * scale), -2147483647, 2147483647).astype("<i4")
+
+        ft_folded = self.ft_shared.weight[:FT_SHARED].repeat(FT_BUCKETS, 1) + self.ft_delta.weight[:FT_IN]
+        out_folded = self.out_shared.unsqueeze(0) + self.out_delta
+        tv_folded = self.ten_val_shared.unsqueeze(0) + self.ten_val_delta
+
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        header = struct.pack(
+            "<8s6I", b"CRMN0002", 2, FT_IN, FT_OUT, L2, TENSION_IN, OUT_BUCKETS,
+        )
+        with open(path, "wb") as f:
+            f.write(header)
+            f.write(q_i16(ft_folded, 255.0).tobytes())
+            f.write(q_i16(self.ft_b, 255.0).tobytes())
+            f.write(q_i16_clamp127(out_folded, 64.0).tobytes())
+            f.write(q_i32(self.out_b, 16320.0).tobytes())
+            f.write(q_i16(tv_folded, 255.0).tobytes())
+            f.write(q_i8(self.l1_w, 64.0).tobytes())
+            f.write(q_i32(self.l1_b, 16320.0).tobytes())
+            f.write(q_i16(self.tension_l2_w, 255.0).tobytes())
+            f.write(q_i16(self.vol_w, 256.0).tobytes())
+            f.write(q_i32(self.vol_b.view(1), 32640.0).tobytes())
+            f.write(q_i8(self.pol_from_w, 16.0).tobytes())
+            f.write(q_i16(self.pol_from_b, 16.0).tobytes())
+            f.write(q_i8(self.pol_to_w, 16.0).tobytes())
+            f.write(q_i16(self.pol_to_b, 16.0).tobytes())
+        sz = os.path.getsize(path)
+        print(f"Exported {path} ({sz:,} bytes)")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--data", nargs="+", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--ckpt-out", default="")
+    ap.add_argument("--resume", default="")
+    ap.add_argument("--epochs", type=float, default=1.5)
+    ap.add_argument("--batch-size", type=int, default=4096)
+    ap.add_argument("--lr", type=float, default=1.5e-3)
+    ap.add_argument("--lr-min", type=float, default=1e-5)
+    ap.add_argument("--wdl-lambda", type=float, default=0.55)
+    ap.add_argument("--wdl-scale", type=float, default=200.0)
+    ap.add_argument("--score-scales", default="", help="Optional comma-separated per-file score scale multipliers")
+    ap.add_argument("--base-wd", type=float, default=0.01)
+    ap.add_argument("--delta-wd", type=float, default=0.50)
+    ap.add_argument("--delta-lr-mult", type=float, default=0.20)
+    ap.add_argument("--ema-decay", type=float, default=0.995)
+    ap.add_argument("--eval-every", type=int, default=250)
+    ap.add_argument("--seed", type=int, default=42)
+    args = ap.parse_args()
+
+    torch.manual_seed(args.seed)
+    np.random.seed(args.seed)
+
+    if torch.cuda.is_available():
+        device = torch.device("cuda")
+    elif torch.backends.mps.is_available():
+        device = torch.device("mps")
+    else:
+        device = torch.device("cpu")
+    print(f"Training CrimsonNetV2 on device={device}")
+
+    chunks = []
+    file_spans = []
+    offset_rec = 0
+    per_file_scales = [float(x) for x in args.score_scales.split(",") if x.strip()] if args.score_scales else []
+    file_idx = 0
+    for spec in args.data:
+        if ":" in spec and not os.path.exists(spec):
+            pat, w_str = spec.rsplit(":", 1)
+            weight = int(w_str)
+        else:
+            pat, weight = spec, 1
+        matched = sorted(glob.glob(pat))
+        for fn in matched:
+            arr = np.fromfile(fn, dtype=np.uint8)
+            n_rec = len(arr) // REC_SIZE
+            if n_rec > 0:
+                arr = arr[: n_rec * REC_SIZE].copy()
+                sc_mult = per_file_scales[file_idx] if file_idx < len(per_file_scales) else 1.0
+                if sc_mult != 1.0:
+                    view_2d = arr.reshape(n_rec, REC_SIZE)
+                    sc_i16 = view_2d[:, 28:30].view("<i2")
+                    sc_i16[:] = np.clip(np.round(sc_i16.astype(np.float32) * sc_mult), -30000, 30000).astype("<i2")
+                chunks.append(arr)
+                file_spans.append((offset_rec, offset_rec + n_rec, weight, fn))
+                offset_rec += n_rec
+                print(f"  loaded {fn}: {n_rec:,} samples (weight={weight}x, score_mult={sc_mult:.2f})")
+                file_idx += 1
+    if not chunks:
+        raise SystemExit("No data files matched!")
+    raw = np.concatenate(chunks, axis=0)
+    total_n = offset_rec
+    print(f"Total raw corpus: {total_n:,} positions ({len(raw)/1e6:.1f} MB)")
+
+    last_s, last_e, _, last_fn = file_spans[-1]
+    last_len = last_e - last_s
+    val_n = min(max(last_len // 20, 4096), 80000)
+    val_start = last_e - val_n
+    val_idx = np.arange(val_start, last_e, dtype=np.int64)
+
+    train_parts = []
+    for s_rec, e_rec, w, _ in file_spans:
+        eff_e = min(e_rec, val_start) if e_rec == last_e else e_rec
+        if eff_e > s_rec:
+            part = np.arange(s_rec, eff_e, dtype=np.int64)
+            for _ in range(max(w, 1)):
+                train_parts.append(part)
+    train_idx = np.concatenate(train_parts, axis=0)
+    train_n = len(train_idx)
+    print(f"Train samples: {train_n:,} | Val unseen ({last_fn}): {val_n:,}")
+
+    lib = load_c_decoder()
+    B = args.batch_size
+
+    stm_np = np.empty((B, 32), dtype=np.int32)
+    ntm_np = np.empty((B, 32), dtype=np.int32)
+    ten_np = np.empty((B, TENSION_IN), dtype=np.float32)
+    bkt_np = np.empty((B,), dtype=np.int64)
+    scp_np = np.empty((B,), dtype=np.float32)
+    wdl_np = np.empty((B,), dtype=np.float32)
+    vol_np = np.empty((B,), dtype=np.float32)
+    pf_np = np.empty((B,), dtype=np.int64)
+    pt_np = np.empty((B,), dtype=np.int64)
+    qt_np = np.empty((B,), dtype=np.float32)
+
+    def decode_to_device(idx_slice):
+        b = len(idx_slice)
+        idx_c = np.ascontiguousarray(idx_slice, dtype=np.int64)
+        lib.decode_batch(
+            raw.ctypes.data, idx_c.ctypes.data, ctypes.c_int64(b),
+            stm_np.ctypes.data, ntm_np.ctypes.data, ten_np.ctypes.data,
+            bkt_np.ctypes.data, scp_np.ctypes.data, wdl_np.ctypes.data,
+            vol_np.ctypes.data, pf_np.ctypes.data, pt_np.ctypes.data, qt_np.ctypes.data,
+        )
+        return (
+            torch.from_numpy(stm_np[:b]).to(device, dtype=torch.long),
+            torch.from_numpy(ntm_np[:b]).to(device, dtype=torch.long),
+            torch.from_numpy(ten_np[:b]).to(device),
+            torch.from_numpy(bkt_np[:b]).to(device),
+            torch.from_numpy(scp_np[:b]).to(device),
+            torch.from_numpy(wdl_np[:b]).to(device),
+            torch.from_numpy(vol_np[:b]).to(device),
+            torch.from_numpy(pf_np[:b]).to(device),
+            torch.from_numpy(pt_np[:b]).to(device),
+            torch.from_numpy(qt_np[:b]).to(device),
+        )
+
+    model = CrimsonNetV2().to(device)
+    if args.resume and os.path.exists(args.resume):
+        print(f"Resuming weights from {args.resume}")
+        model.load_state_dict(torch.load(args.resume, map_location=device, weights_only=True))
+
+    delta_params = [model.ft_delta.weight, model.out_delta, model.ten_val_delta]
+    delta_ids = {id(p) for p in delta_params}
+    base_params = [p for p in model.parameters() if id(p) not in delta_ids]
+
+    opt = torch.optim.AdamW(
+        [
+            {"params": base_params, "lr": args.lr, "weight_decay": args.base_wd},
+            {"params": delta_params, "lr": args.lr * args.delta_lr_mult, "weight_decay": args.delta_wd},
+        ],
+        betas=(0.9, 0.999),
+    )
+    steps_per_epoch = max(1, train_n // B)
+    total_steps = max(1, int(round(args.epochs * steps_per_epoch)))
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=total_steps, eta_min=args.lr_min)
+    ema_start = int(total_steps * 0.45)
+    ema_state = None
+    ema_decay = args.ema_decay
+
+    def compute_losses(batch):
+        stm, ntm, ten, bkt, scp, wdl, vol, pf, pt, qt = batch
+        val_raw, aux_val, vol_pred, pol_from, pol_to = model(stm, ntm, ten, bkt)
+
+        pred_wdl = torch.sigmoid(val_raw * (EVAL_SCALE / args.wdl_scale))
+        search_wdl = torch.sigmoid(scp / args.wdl_scale)
+        target_wdl = args.wdl_lambda * search_wdl + (1.0 - args.wdl_lambda) * wdl
+        val_weight = 0.25 + 0.75 * qt
+        val_loss = (((pred_wdl - target_wdl) ** 2) * val_weight).mean()
+
+        # Aux value probe shapes L2 latent space for Insight #3 Online Adaptation
+        aux_wdl = torch.sigmoid(aux_val * (EVAL_SCALE / args.wdl_scale))
+        aux_loss = (((aux_wdl - target_wdl) ** 2) * val_weight).mean()
+
+        # Insight #2 Volatility Loss
+        outcome_surprise = torch.abs(search_wdl - wdl) * 0.8
+        vol_target = torch.clamp(vol / 100.0 + outcome_surprise, 0.15, 2.60)
+        vol_loss = F.smooth_l1_loss(vol_pred, vol_target)
+
+        # Insight #4 Factorized Policy Loss (horizontally king-mirrored + emphasized on quiet moves!)
+        pol_w = 0.30 + 0.70 * qt
+        pol_ce = 0.5 * (F.cross_entropy(pol_from, pf, reduction="none") + F.cross_entropy(pol_to, pt, reduction="none"))
+        pol_loss = (pol_ce * pol_w).mean()
+
+        total = val_loss + 0.15 * aux_loss + 0.10 * vol_loss + 0.15 * pol_loss
+        return total, val_loss, vol_loss, pol_loss
+
+    best_va = 1e9
+    best_state = None
+    global_step = 0
+    t_start = time.time()
+
+    def run_val(eval_model=None):
+        m = model if eval_model is None else eval_model
+        m.eval()
+        v_val = v_vol = v_pol = 0.0
+        v_nb = 0
+        with torch.no_grad():
+            for vs in range(0, val_n, B):
+                vbatch = decode_to_device(val_idx[vs : min(vs + B, val_n)])
+                stm, ntm, ten, bkt, scp, wdl, vol, pf, pt, qt = vbatch
+                val_raw, _, vol_pred, pol_from, pol_to = m(stm, ntm, ten, bkt)
+                pred_wdl = torch.sigmoid(val_raw * (EVAL_SCALE / args.wdl_scale))
+                search_wdl = torch.sigmoid(scp / args.wdl_scale)
+                target_wdl = args.wdl_lambda * search_wdl + (1.0 - args.wdl_lambda) * wdl
+                val_weight = 0.25 + 0.75 * qt
+                vl = (((pred_wdl - target_wdl) ** 2) * val_weight).mean()
+                outcome_surprise = torch.abs(search_wdl - wdl) * 0.8
+                vol_target = torch.clamp(vol / 100.0 + outcome_surprise, 0.15, 2.60)
+                voll = F.smooth_l1_loss(vol_pred, vol_target)
+                pl = 0.5 * (F.cross_entropy(pol_from, pf) + F.cross_entropy(pol_to, pt))
+                v_val += vl.item()
+                v_vol += voll.item()
+                v_pol += pl.item()
+                v_nb += 1
+        m.train()
+        return v_val / max(v_nb, 1), v_vol / max(v_nb, 1), v_pol / max(v_nb, 1)
+
+    def maybe_eval_and_record(tag_str, tr_val_avg):
+        nonlocal best_va, best_state
+        va_val, va_vol, va_pol = run_val(model)
+        mark = ""
+        if va_val < best_va:
+            best_va = va_val
+            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+            mark = " *"
+        ema_str = ""
+        if ema_state is not None:
+            saved = {k: v.detach().clone() for k, v in model.state_dict().items()}
+            model.load_state_dict(ema_state)
+            ev_val, _, _ = run_val(model)
+            ema_str = f" ema={ev_val:.5f}"
+            if ev_val < best_va:
+                best_va = ev_val
+                best_state = {k: v.detach().cpu().clone() for k, v in ema_state.items()}
+                mark = " *EMA"
+            model.load_state_dict(saved)
+        lr_now = scheduler.get_last_lr()[0]
+        print(
+            f"  {tag_str} | tr_val={tr_val_avg:.5f} va_val={va_val:.5f}{ema_str} | "
+            f"va_vol={va_vol:.4f} va_pol={va_pol:.3f} | lr={lr_now:.5f}{mark}",
+            flush=True,
+        )
+
+    ep = 0
+    while global_step < total_steps:
+        ep += 1
+        model.train()
+        np.random.shuffle(train_idx)
+        ep_val = ep_vol = ep_pol = 0.0
+        nb = 0
+        t0 = time.time()
+        for s in range(0, train_n - B + 1, B):
+            if global_step >= total_steps:
+                break
+            batch = decode_to_device(train_idx[s : s + B])
+            opt.zero_grad(set_to_none=True)
+            total, vl, voll, pl = compute_losses(batch)
+            total.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+            opt.step()
+            scheduler.step()
+            model.clamp_weights_()
+            ep_val += vl.item()
+            ep_vol += voll.item()
+            ep_pol += pl.item()
+            nb += 1
+            global_step += 1
+
+            if ema_decay > 0.0 and global_step >= ema_start:
+                with torch.no_grad():
+                    if ema_state is None:
+                        ema_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
+                    else:
+                        for k, v in model.state_dict().items():
+                            ema_state[k].mul_(ema_decay).add_(v.detach(), alpha=1.0 - ema_decay)
+
+            if args.eval_every > 0 and (global_step % args.eval_every) == 0:
+                maybe_eval_and_record(f"step {global_step:4d}/{total_steps} (ep {ep})", ep_val / nb)
+
+        dt = time.time() - t0
+        pos_s = (nb * B) / max(dt, 1e-6)
+        maybe_eval_and_record(f"Ep {ep:02d} ({pos_s/1e6:.2f}M pos/s, {dt:.1f}s)", ep_val / max(nb, 1))
+
+    if best_state is not None:
+        print(f"Restoring best unseen-game validation checkpoint (va_val={best_va:.5f})")
+        model.load_state_dict({k: v.to(device) for k, v in best_state.items()})
+
+    model.export_cnn(args.out)
+    if args.ckpt_out:
+        os.makedirs(os.path.dirname(os.path.abspath(args.ckpt_out)), exist_ok=True)
+        torch.save(model.state_dict(), args.ckpt_out)
+        print(f"Saved checkpoint {args.ckpt_out}")
+    print(f"Total training time: {time.time() - t_start:.1f}s")
+
+
+if __name__ == "__main__":
+    main()

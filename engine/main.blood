@@ -1,0 +1,43 @@
+namespace crimson
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    provide { std.tasks.PoolTasks } {
+        let z = Zobrist.init()
+        let att = AttackTables.init()
+        let args = std.os.args()
+        if args.len() > 0u64 && args[0] == "bench" {
+            let d = if args.len() > 1u64 { (std.num.parse_u64(args[1]) ?? 10u64).to_i32() } else { 10i32 }
+            let net_p = if args.len() > 2u64 { args[2] } else { "" }
+            run_bench(d, net_p, att, z)
+            return
+        }
+        if args.len() > 0u64 && args[0] == "perft" {
+            let d = if args.len() > 1u64 { std.num.parse_u64(args[1]) ?? 5u64 } else { 5u64 }
+            let b = Board.from_fen(STARTPOS_FEN, z)
+            let t0 = std.perf.now_ns()
+            let nodes = perft(mut b, d, att, z)
+            let dt = std.perf.now_ns() - t0
+            let nps = if dt > 0u64 { (nodes * 1000000000u64) / dt } else { 0u64 }
+            let s = "perft($d) = $nodes ($nps nps)\n"
+            let _ = std.sys.Stdio.write_out(s) catch { _ => () }
+            return
+        }
+        if args.len() > 0u64 && args[0] == "datagen" {
+            // crimson datagen <out_path> <num_games> <nodes_per_move> <threads> <seed> [net_path]
+            let out_path = if args.len() > 1u64 { args[1] } else { "data/gen0.bin" }
+            let num_games = if args.len() > 2u64 { std.num.parse_u64(args[2]) ?? 1000u64 } else { 1000u64 }
+            let nodes_pm = if args.len() > 3u64 { std.num.parse_u64(args[3]) ?? 5000u64 } else { 5000u64 }
+            let n_threads = if args.len() > 4u64 { std.num.parse_u64(args[4]) ?? 2u64 } else { 2u64 }
+            let seed = if args.len() > 5u64 { std.num.parse_u64(args[5]) ?? 12345u64 } else { 12345u64 }
+            let net_p = if args.len() > 6u64 { args[6] } else { "" }
+            run_datagen(out_path, num_games, nodes_pm, n_threads, seed, net_p, att, z)
+            return
+        }
+        // Optional default EvalFile via CLI arg `--net <path>` or env `CRIMSON_NET`
+        let default_net = std.sys.Env.var("CRIMSON_NET") ?? ""
+        if args.len() >= 2u64 && args[0] == "--net" {
+            default_net = args[1].clone()
+        }
+        run_uci(default_net, att, z)
+    }
+}

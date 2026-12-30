@@ -1,0 +1,485 @@
+namespace crimson
+
+pub struct MoveList {
+    pub moves: [u32; 256],
+    pub scores: [i32; 256],
+    pub len: u64,
+}
+
+pub fn MoveList.new() -> MoveList {
+    MoveList { moves: [0u32; 256], scores: [0i32; 256], len: 0u64 }
+}
+
+@inline(always)
+pub fn MoveList.push(mut ml: MoveList, m: u32) {
+    ml.moves[ml.len] = m
+    ml.len += 1u64
+}
+
+@derive(Copy)
+pub struct CheckPinInfo {
+    pub checkers: u64,
+    pub pinned: u64,
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn compute_check_pin(b: Board, us: u8, att: AttackTables) -> CheckPinInfo {
+    let them = us ^ 1u8
+    let ksq = b.king_sq[us.to_u64()].to_u64()
+    let tbase = them.to_u64() * 6u64
+    let occ = b.occ[2]
+    let us_occ = b.occ[us.to_u64()]
+
+    let checkers = (att.pawn_attacks(us, ksq) & b.pieces[tbase + PT_PAWN.to_u64()])
+        | (att.knight[ksq] & b.pieces[tbase + PT_KNIGHT.to_u64()])
+
+    let bq = b.pieces[tbase + PT_BISHOP.to_u64()] | b.pieces[tbase + PT_QUEEN.to_u64()]
+    let rq = b.pieces[tbase + PT_ROOK.to_u64()] | b.pieces[tbase + PT_QUEEN.to_u64()]
+
+    let pinned: u64 = 0u64
+    let snipers = (att.bishop_attacks(ksq, 0u64) & bq) | (att.rook_attacks(ksq, 0u64) & rq)
+    let s = snipers
+    while s != 0u64 {
+        let ssq = pop_lsb(mut s)
+        let between_occ = att.between[ksq * 64u64 + ssq] & occ
+        if between_occ == 0u64 {
+            checkers |= 1u64 << ssq
+        } else if (between_occ & (between_occ - 1u64)) == 0u64 {
+            pinned |= between_occ & us_occ
+        }
+    }
+
+    CheckPinInfo { checkers, pinned }
+}
+
+@inline(always)
+@overflow(wrap)
+fn ep_is_legal(b: Board, from: u64, to: u64, att: AttackTables) -> bool {
+    let us = b.side
+    let them = us ^ 1u8
+    let cap_sq = if us == WHITE { to - 8u64 } else { to + 8u64 }
+    let occ = (b.occ[2] ^ (1u64 << from) ^ (1u64 << cap_sq)) | (1u64 << to)
+    let ksq = b.king_sq[us.to_u64()].to_u64()
+    let tbase = them.to_u64() * 6u64
+    let rq = b.pieces[tbase + PT_ROOK.to_u64()] | b.pieces[tbase + PT_QUEEN.to_u64()]
+    if (att.rook_attacks(ksq, occ) & rq) != 0u64 { return false }
+    let bq = b.pieces[tbase + PT_BISHOP.to_u64()] | b.pieces[tbase + PT_QUEEN.to_u64()]
+    if (att.bishop_attacks(ksq, occ) & bq) != 0u64 { return false }
+    true
+}
+
+@inline(always)
+fn push_promos(mut ml: MoveList, from: u64, to: u64, is_cap: bool, captures_only: bool) {
+    if is_cap {
+        ml.push(make_move(from, to, MF_PROMO_CAP_Q))
+        ml.push(make_move(from, to, MF_PROMO_CAP_N))
+        if !captures_only {
+            ml.push(make_move(from, to, MF_PROMO_CAP_R))
+            ml.push(make_move(from, to, MF_PROMO_CAP_B))
+        }
+    } else {
+        ml.push(make_move(from, to, MF_PROMO_Q))
+        if !captures_only {
+            ml.push(make_move(from, to, MF_PROMO_N))
+            ml.push(make_move(from, to, MF_PROMO_R))
+            ml.push(make_move(from, to, MF_PROMO_B))
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn gen_legal_moves(b: Board, att: AttackTables, captures_only: bool, mut ml: MoveList) {
+    ml.len = 0u64
+    let us = b.side
+    let them = us ^ 1u8
+    let ubase = us.to_u64() * 6u64
+    let ksq = b.king_sq[us.to_u64()].to_u64()
+    let us_occ = b.occ[us.to_u64()]
+    let them_occ = b.occ[them.to_u64()]
+    let all_occ = b.occ[2]
+    let empty = ~all_occ
+
+    let cpi = compute_check_pin(b, us, att)
+    let checkers = cpi.checkers
+    let pinned = cpi.pinned
+    let num_checkers = checkers.popcount()
+
+    // 1. King moves (always legal if destination not attacked with king removed)
+    let occ_no_king = all_occ ^ (1u64 << ksq)
+    let king_targets = att.king[ksq] & (~us_occ)
+    if captures_only {
+        king_targets &= them_occ
+    }
+    let km = king_targets
+    while km != 0u64 {
+        let to = pop_lsb(mut km)
+        if !b.is_sq_attacked_occ(them, to, occ_no_king, att) {
+            let flag = if (them_occ & (1u64 << to)) != 0u64 { MF_CAPTURE } else { MF_QUIET }
+            ml.push(make_move(ksq, to, flag))
+        }
+    }
+
+    // Double check: ONLY king moves are legal!
+    if num_checkers > 1u64 {
+        return
+    }
+
+    // Target mask for non-king pieces (must block or capture checker if in single check)
+    let check_mask: u64 = if num_checkers == 1u64 {
+        let csq = checkers.trailing_zeros()
+        att.between[ksq * 64u64 + csq] | checkers
+    } else {
+        0xffffffffffffffffu64
+    }
+
+    // 2. Castling (only when not in check and generating quiet moves)
+    if num_checkers == 0u64 && !captures_only {
+        if us == WHITE {
+            if (b.castling & CASTLE_WK) != 0u8 && (all_occ & 0x60u64) == 0u64 {
+                if !b.is_sq_attacked(BLACK, 5u64, att) && !b.is_sq_attacked(BLACK, 6u64, att) {
+                    ml.push(make_move(4u64, 6u64, MF_CASTLE_K))
+                }
+            }
+            if (b.castling & CASTLE_WQ) != 0u8 && (all_occ & 0x0eu64) == 0u64 {
+                if !b.is_sq_attacked(BLACK, 3u64, att) && !b.is_sq_attacked(BLACK, 2u64, att) {
+                    ml.push(make_move(4u64, 2u64, MF_CASTLE_Q))
+                }
+            }
+        } else {
+            if (b.castling & CASTLE_BK) != 0u8 && (all_occ & 0x6000000000000000u64) == 0u64 {
+                if !b.is_sq_attacked(WHITE, 61u64, att) && !b.is_sq_attacked(WHITE, 62u64, att) {
+                    ml.push(make_move(60u64, 62u64, MF_CASTLE_K))
+                }
+            }
+            if (b.castling & CASTLE_BQ) != 0u8 && (all_occ & 0x0e00000000000000u64) == 0u64 {
+                if !b.is_sq_attacked(WHITE, 59u64, att) && !b.is_sq_attacked(WHITE, 58u64, att) {
+                    ml.push(make_move(60u64, 58u64, MF_CASTLE_Q))
+                }
+            }
+        }
+    }
+
+    // 3. Pawns
+    let pawns = b.pieces[ubase + PT_PAWN.to_u64()]
+    if us == WHITE {
+        let p = pawns
+        while p != 0u64 {
+            let from = pop_lsb(mut p)
+            let is_pin = (pinned & (1u64 << from)) != 0u64
+            let pin_ray = if is_pin { att.line[ksq * 64u64 + from] } else { 0xffffffffffffffffu64 }
+            let r = rank_of(from)
+
+            // Captures
+            let caps = att.pawn_attacks(WHITE, from) & them_occ & check_mask & pin_ray
+            let c = caps
+            while c != 0u64 {
+                let to = pop_lsb(mut c)
+                if r == 6u64 {
+                    push_promos(mut ml, from, to, true, captures_only)
+                } else {
+                    ml.push(make_move(from, to, MF_CAPTURE))
+                }
+            }
+
+            // En passant
+            if b.ep_sq != NO_SQ {
+                let ep = b.ep_sq.to_u64()
+                if (att.pawn_attacks(WHITE, from) & (1u64 << ep)) != 0u64 {
+                    if (num_checkers == 0u64 || (check_mask & (1u64 << ep)) != 0u64 || (checkers & (1u64 << (ep - 8u64))) != 0u64) {
+                        if ep_is_legal(b, from, ep, att) {
+                            ml.push(make_move(from, ep, MF_EP))
+                        }
+                    }
+                }
+            }
+
+            // Single push & promotion push
+            let push1 = from + 8u64
+            if (empty & (1u64 << push1)) != 0u64 {
+                if r == 6u64 {
+                    if ((check_mask & pin_ray) & (1u64 << push1)) != 0u64 {
+                        push_promos(mut ml, from, push1, false, captures_only)
+                    }
+                } else if !captures_only {
+                    if ((check_mask & pin_ray) & (1u64 << push1)) != 0u64 {
+                        ml.push(make_move(from, push1, MF_QUIET))
+                    }
+                    if r == 1u64 {
+                        let push2 = from + 16u64
+                        if (empty & check_mask & pin_ray & (1u64 << push2)) != 0u64 {
+                            ml.push(make_move(from, push2, MF_DOUBLE_PUSH))
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        let p = pawns
+        while p != 0u64 {
+            let from = pop_lsb(mut p)
+            let is_pin = (pinned & (1u64 << from)) != 0u64
+            let pin_ray = if is_pin { att.line[ksq * 64u64 + from] } else { 0xffffffffffffffffu64 }
+            let r = rank_of(from)
+
+            let caps = att.pawn_attacks(BLACK, from) & them_occ & check_mask & pin_ray
+            let c = caps
+            while c != 0u64 {
+                let to = pop_lsb(mut c)
+                if r == 1u64 {
+                    push_promos(mut ml, from, to, true, captures_only)
+                } else {
+                    ml.push(make_move(from, to, MF_CAPTURE))
+                }
+            }
+
+            if b.ep_sq != NO_SQ {
+                let ep = b.ep_sq.to_u64()
+                if (att.pawn_attacks(BLACK, from) & (1u64 << ep)) != 0u64 {
+                    if (num_checkers == 0u64 || (check_mask & (1u64 << ep)) != 0u64 || (checkers & (1u64 << (ep + 8u64))) != 0u64) {
+                        if ep_is_legal(b, from, ep, att) {
+                            ml.push(make_move(from, ep, MF_EP))
+                        }
+                    }
+                }
+            }
+
+            let push1 = from - 8u64
+            if (empty & (1u64 << push1)) != 0u64 {
+                if r == 1u64 {
+                    if ((check_mask & pin_ray) & (1u64 << push1)) != 0u64 {
+                        push_promos(mut ml, from, push1, false, captures_only)
+                    }
+                } else if !captures_only {
+                    if ((check_mask & pin_ray) & (1u64 << push1)) != 0u64 {
+                        ml.push(make_move(from, push1, MF_QUIET))
+                    }
+                    if r == 6u64 {
+                        let push2 = from - 16u64
+                        if (empty & check_mask & pin_ray & (1u64 << push2)) != 0u64 {
+                            ml.push(make_move(from, push2, MF_DOUBLE_PUSH))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let valid_dst = (if captures_only { them_occ } else { ~us_occ }) & check_mask
+
+    // 4. Knights (pinned knights can NEVER move)
+    let knights = b.pieces[ubase + PT_KNIGHT.to_u64()] & (~pinned)
+    while knights != 0u64 {
+        let from = pop_lsb(mut knights)
+        let targets = att.knight[from] & valid_dst
+        while targets != 0u64 {
+            let to = pop_lsb(mut targets)
+            let flag = if (them_occ & (1u64 << to)) != 0u64 { MF_CAPTURE } else { MF_QUIET }
+            ml.push(make_move(from, to, flag))
+        }
+    }
+
+    // 5. Bishops
+    let bishops = b.pieces[ubase + PT_BISHOP.to_u64()]
+    while bishops != 0u64 {
+        let from = pop_lsb(mut bishops)
+        let pin_ray = if (pinned & (1u64 << from)) != 0u64 { att.line[ksq * 64u64 + from] } else { 0xffffffffffffffffu64 }
+        let targets = att.bishop_attacks(from, all_occ) & valid_dst & pin_ray
+        while targets != 0u64 {
+            let to = pop_lsb(mut targets)
+            let flag = if (them_occ & (1u64 << to)) != 0u64 { MF_CAPTURE } else { MF_QUIET }
+            ml.push(make_move(from, to, flag))
+        }
+    }
+
+    // 6. Rooks
+    let rooks = b.pieces[ubase + PT_ROOK.to_u64()]
+    while rooks != 0u64 {
+        let from = pop_lsb(mut rooks)
+        let pin_ray = if (pinned & (1u64 << from)) != 0u64 { att.line[ksq * 64u64 + from] } else { 0xffffffffffffffffu64 }
+        let targets = att.rook_attacks(from, all_occ) & valid_dst & pin_ray
+        while targets != 0u64 {
+            let to = pop_lsb(mut targets)
+            let flag = if (them_occ & (1u64 << to)) != 0u64 { MF_CAPTURE } else { MF_QUIET }
+            ml.push(make_move(from, to, flag))
+        }
+    }
+
+    // 7. Queens
+    let queens = b.pieces[ubase + PT_QUEEN.to_u64()]
+    while queens != 0u64 {
+        let from = pop_lsb(mut queens)
+        let pin_ray = if (pinned & (1u64 << from)) != 0u64 { att.line[ksq * 64u64 + from] } else { 0xffffffffffffffffu64 }
+        let targets = att.queen_attacks(from, all_occ) & valid_dst & pin_ray
+        while targets != 0u64 {
+            let to = pop_lsb(mut targets)
+            let flag = if (them_occ & (1u64 << to)) != 0u64 { MF_CAPTURE } else { MF_QUIET }
+            ml.push(make_move(from, to, flag))
+        }
+    }
+}
+
+// Static Exchange Evaluation (SEE >= threshold)
+const SEE_VALUES: [i32; 7] = [100i32, 320i32, 330i32, 500i32, 950i32, 20000i32, 0i32]
+
+@inline(always)
+pub fn see_val(pt: u8) -> i32 {
+    SEE_VALUES[pt.to_u64()]
+}
+
+@overflow(wrap)
+pub fn see_ge(b: Board, m: u32, threshold: i32, att: AttackTables) -> bool {
+    let flag = move_flag(m)
+    if flag == MF_CASTLE_K || flag == MF_CASTLE_Q {
+        return 0i32 >= threshold
+    }
+    let from = move_from(m)
+    let to = move_to(m)
+
+    let next_victim = if move_is_promo(m) {
+        move_promo_pt(m)
+    } else {
+        piece_type(b.mailbox[from])
+    }
+
+    let balance: i32 = if flag == MF_EP {
+        see_val(PT_PAWN)
+    } else if b.mailbox[to] != NO_PIECE {
+        see_val(piece_type(b.mailbox[to]))
+    } else {
+        0i32
+    }
+    if move_is_promo(m) {
+        balance += see_val(next_victim) - see_val(PT_PAWN)
+    }
+    balance -= threshold
+    if balance < 0i32 { return false }
+
+    balance -= see_val(next_victim)
+    if balance >= 0i32 { return true }
+
+    let occ = (b.occ[2] ^ (1u64 << from)) | (1u64 << to)
+    if flag == MF_EP {
+        let cap_sq = if b.side == WHITE { to - 8u64 } else { to + 8u64 }
+        occ ^= 1u64 << cap_sq
+    }
+
+    let diag = b.pieces[WB.to_u64()] | b.pieces[BB.to_u64()] | b.pieces[WQ.to_u64()] | b.pieces[BQ.to_u64()]
+    let orth = b.pieces[WR.to_u64()] | b.pieces[BR.to_u64()] | b.pieces[WQ.to_u64()] | b.pieces[BQ.to_u64()]
+
+    let attackers = b.attackers_to(to, occ, att) & occ
+    let stm = b.side ^ 1u8
+
+    while true {
+        let my_att = attackers & b.occ[stm.to_u64()]
+        if my_att == 0u64 { break }
+
+        let base = stm.to_u64() * 6u64
+        let pt: u8 = PT_PAWN
+        let sq_bit: u64 = 0u64
+        for p in 0..6u64 {
+            let subset = my_att & b.pieces[base + p]
+            if subset != 0u64 {
+                pt = p.to_u8()
+                sq_bit = subset & (0u64 - subset)
+                break
+            }
+        }
+
+        occ ^= sq_bit
+        if pt == PT_PAWN || pt == PT_BISHOP || pt == PT_QUEEN {
+            attackers |= att.bishop_attacks(to, occ) & diag
+        }
+        if pt == PT_ROOK || pt == PT_QUEEN {
+            attackers |= att.rook_attacks(to, occ) & orth
+        }
+        attackers &= occ
+
+        stm ^= 1u8
+        balance = -balance - 1i32 - see_val(pt)
+        if balance >= 0i32 {
+            if pt == PT_KING && (attackers & b.occ[stm.to_u64()]) != 0u64 {
+                stm ^= 1u8
+            }
+            break
+        }
+    }
+
+    stm != b.side
+}
+
+// Perft for move-generation verification and speed benchmarking
+pub fn perft(mut b: Board, depth: u64, att: AttackTables, z: Zobrist) -> u64 {
+    let ml = MoveList.new()
+    gen_legal_moves(b, att, false, mut ml)
+    if depth == 1u64 {
+        return ml.len
+    }
+    if depth == 0u64 {
+        return 1u64
+    }
+    let nodes: u64 = 0u64
+    for i in 0..ml.len {
+        let m = ml.moves[i]
+        let undo = b.do_move(m, z)
+        nodes += perft(mut b, depth - 1u64, att, z)
+        b.undo_move(m, undo)
+    }
+    nodes
+}
+
+test "perft startpos depth 4" {
+    let z = Zobrist.init()
+    let att = AttackTables.init()
+    let b = Board.from_fen(STARTPOS_FEN, z)
+    assert perft(mut b, 1u64, att, z) == 20u64
+    assert perft(mut b, 2u64, att, z) == 400u64
+    assert perft(mut b, 3u64, att, z) == 8902u64
+    assert perft(mut b, 4u64, att, z) == 197281u64
+}
+
+test "perft kiwipete depth 3" {
+    let z = Zobrist.init()
+    let att = AttackTables.init()
+    let b = Board.from_fen("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1", z)
+    assert perft(mut b, 1u64, att, z) == 48u64
+    assert perft(mut b, 2u64, att, z) == 2039u64
+    assert perft(mut b, 3u64, att, z) == 97862u64
+}
+
+test "perft position 3 ep pin depth 4" {
+    let z = Zobrist.init()
+    let att = AttackTables.init()
+    let b = Board.from_fen("8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1", z)
+    assert perft(mut b, 1u64, att, z) == 14u64
+    assert perft(mut b, 2u64, att, z) == 191u64
+    assert perft(mut b, 3u64, att, z) == 2812u64
+    assert perft(mut b, 4u64, att, z) == 43238u64
+}
+
+test "perft position 4 promotions depth 3" {
+    let z = Zobrist.init()
+    let att = AttackTables.init()
+    let b = Board.from_fen("r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1", z)
+    assert perft(mut b, 1u64, att, z) == 6u64
+    assert perft(mut b, 2u64, att, z) == 264u64
+    assert perft(mut b, 3u64, att, z) == 9467u64
+}
+
+test "perft position 5 depth 3" {
+    let z = Zobrist.init()
+    let att = AttackTables.init()
+    let b = Board.from_fen("rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8", z)
+    assert perft(mut b, 1u64, att, z) == 44u64
+    assert perft(mut b, 2u64, att, z) == 1486u64
+    assert perft(mut b, 3u64, att, z) == 62379u64
+}
+
+test "perft position 6 depth 3" {
+    let z = Zobrist.init()
+    let att = AttackTables.init()
+    let b = Board.from_fen("r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10", z)
+    assert perft(mut b, 1u64, att, z) == 46u64
+    assert perft(mut b, 2u64, att, z) == 2079u64
+    assert perft(mut b, 3u64, att, z) == 89890u64
+}

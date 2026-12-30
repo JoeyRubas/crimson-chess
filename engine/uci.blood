@@ -1,0 +1,315 @@
+namespace crimson
+
+// Full UCI Protocol + Lazy SMP + EvalFile loading + Bench + Perft CLI
+
+fn parse_uci_move(b: Board, s: str, att: AttackTables) -> u32 {
+    let ml = MoveList.new()
+    gen_legal_moves(b, att, false, mut ml)
+    for i in 0..ml.len {
+        let m = ml.moves[i]
+        if move_to_uci(m) == s {
+            return m
+        }
+    }
+    MOVE_NONE
+}
+
+fn write_line(s: str) needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    out.push_str(s)
+    out.push_byte(10u8)
+    let _ = std.sys.Stdio.write_out(out.view_of()) catch { _ => () }
+}
+
+const BENCH_FENS: [str; 12] = [
+    "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+    "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+    "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+    "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1",
+    "rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8",
+    "r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10",
+    "r1bq1rk1/pp2ppbp/2np1np1/8/2BNP3/2N1BP2/PPPQ2PP/R3K2R w KQ - 3 9",
+    "2rr3k/pp3pp1/1nnqbN1p/3pN3/2pP4/2P3Q1/PPB4P/R4RK1 w - - 0 1",
+    "r2q1rk1/ppp2ppp/2n1bn2/2b1p3/3pP3/3P1NP1/PPP1NPBP/R1BQ1RK1 b - - 0 8",
+    "8/5pk1/6p1/3P3p/2R4P/6P1/r4PK1/8 w - - 0 40",
+    "r1b2rk1/pp2bppp/1q2p3/3pP3/3n4/2NB1N2/PP3PPP/R2Q1RK1 w - - 0 13",
+    "3r2k1/pp3ppp/2n1b3/2bp4/8/2P2NP1/PP2PPBP/R2Q1RK1 w - - 0 14",
+]
+
+pub fn run_bench(depth: i32, net_path: str, att: AttackTables, z: Zobrist) needs { std.sys.Stdio, std.sys.Fs } {
+    let net = if !net_path.is_empty() { CrimsonNet.load(net_path) } else { CrimsonNet.empty() }
+    let tt = TranspositionTable.new(16u64)
+    let worker = SearchWorker.new(0u64, InsightFlags.all_on())
+    let stop_flag = std.sync.Atomic.new<bool>(false)
+    let t0 = std.perf.now_ns()
+    let total_nodes: u64 = 0u64
+
+    for i in 0..12u64 {
+        tt.clear()
+        worker.clear_heuristics()
+        let b = Board.from_fen(BENCH_FENS[i], z)
+        let lim = SearchLimits {
+            max_depth: depth,
+            max_nodes: 0u64,
+            soft_ms: 0u64,
+            hard_ms: 0u64,
+            infinite: false,
+            silent: true,
+        }
+        let res = search_position(mut worker, mut b, lim, att, z, tt, net, stop_flag)
+        total_nodes += res.nodes
+    }
+
+    let elapsed_ns = std.perf.now_ns() - t0
+    let nps = if elapsed_ns > 0u64 { (total_nodes * 1000000000u64) / elapsed_ns } else { 0u64 }
+    let ms = elapsed_ns / 1000000u64
+    write_line("$total_nodes nodes $nps nps (${ms}ms, nnue=${net.loaded})")
+}
+
+pub fn run_uci(default_net_path: str, att: AttackTables, z: Zobrist) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
+    let hash_mb: u64 = 64u64
+    let threads: u64 = 1u64
+    let tt = TranspositionTable.new(hash_mb)
+    let flags = InsightFlags.all_on()
+    let worker = SearchWorker.new(0u64, flags)
+    let board = Board.from_fen(STARTPOS_FEN, z)
+    let stop_flag = std.sync.Atomic.new<bool>(false)
+    let net = if !default_net_path.is_empty() { CrimsonNet.load(default_net_path) } else { CrimsonNet.empty() }
+
+    let inbuf = std.bytes.Bytes.with_capacity(4096u64)
+    let chunk = std.bytes.Bytes.with_capacity(4096u64)
+
+    while true {
+        let view = inbuf.view_of()
+        let nl_pos: u64 = view.len()
+        for i in 0..view.len() {
+            if view[i] == 10u8 {
+                nl_pos = i
+                break
+            }
+        }
+        if nl_pos == view.len() {
+            chunk.clear()
+            let n = std.sys.Stdio.read_in(mut chunk) catch { _ => 0u64 }
+            if n == 0u64 {
+                if inbuf.is_empty() { break }
+                nl_pos = inbuf.len()
+            } else {
+                inbuf.push_bytes(chunk.view_of())
+                continue
+            }
+        }
+
+        let line_raw = inbuf.to_str_range(0u64, nl_pos) ?? ""
+        let drop_n = if nl_pos < inbuf.len() { nl_pos + 1u64 } else { nl_pos }
+        inbuf.consume(drop_n)
+
+        let line = line_raw.trim()
+        if line.is_empty() { continue }
+
+        let tokens = line.split(" ")
+        if tokens.is_empty() { continue }
+        let cmd = tokens[0]
+
+        if cmd == "uci" {
+            write_line("id name Crimson 1.0")
+            write_line("id author Crimson Team (Pure Blood)")
+            write_line("option name Hash type spin default 64 min 1 max 4096")
+            write_line("option name Threads type spin default 1 min 1 max 64")
+            write_line("option name EvalFile type string default ")
+            write_line("option name UseTension type check default true")
+            write_line("option name UseVolatility type check default true")
+            write_line("option name UseOnlineAdapt type check default true")
+            write_line("option name UsePolicyHead type check default true")
+            write_line("option name UseCrossBilinear type check default true")
+            write_line("uciok")
+        } else if cmd == "isready" {
+            write_line("readyok")
+        } else if cmd == "ucinewgame" {
+            tt.clear()
+            worker.clear_heuristics()
+            board = Board.from_fen(STARTPOS_FEN, z)
+        } else if cmd == "setoption" {
+            let name = ""
+            let val = ""
+            let mode: u64 = 0u64
+            for i in 1..tokens.len() {
+                let tok = tokens[i]
+                if tok == "name" { mode = 1u64 }
+                else if tok == "value" { mode = 2u64 }
+                else if mode == 1u64 {
+                    if !name.is_empty() { name.push(" ") }
+                    name.push(tok)
+                } else if mode == 2u64 {
+                    if !val.is_empty() { val.push(" ") }
+                    val.push(tok)
+                }
+            }
+            if name == "Hash" {
+                hash_mb = std.num.parse_u64(val) ?? 64u64
+                tt = TranspositionTable.new(hash_mb)
+            } else if name == "Threads" {
+                threads = std.num.clamp<u64>(std.num.parse_u64(val) ?? 1u64, 1u64, 64u64)
+            } else if name == "EvalFile" {
+                if val.is_empty() || val == "<empty>" {
+                    net = CrimsonNet.empty()
+                } else {
+                    net = CrimsonNet.load(val)
+                }
+            } else if name == "UseTension" {
+                flags.use_tension = val == "true"
+                worker.flags = flags
+            } else if name == "UseVolatility" {
+                flags.use_volatility = val == "true"
+                worker.flags = flags
+            } else if name == "UseOnlineAdapt" {
+                flags.use_online_adapt = val == "true"
+                worker.flags = flags
+            } else if name == "UsePolicyHead" {
+                flags.use_policy_head = val == "true"
+                worker.flags = flags
+            } else if name == "UseCrossBilinear" {
+                flags.use_cross_bilinear = val == "true"
+                worker.flags = flags
+            }
+        } else if cmd == "position" {
+            let idx: u64 = 1u64
+            if idx < tokens.len() && tokens[idx] == "startpos" {
+                board = Board.from_fen(STARTPOS_FEN, z)
+                idx += 1u64
+            } else if idx < tokens.len() && tokens[idx] == "fen" {
+                idx += 1u64
+                let fen = ""
+                while idx < tokens.len() && tokens[idx] != "moves" {
+                    if !fen.is_empty() { fen.push(" ") }
+                    fen.push(tokens[idx])
+                    idx += 1u64
+                }
+                board = Board.from_fen(fen, z)
+            }
+            if idx < tokens.len() && tokens[idx] == "moves" {
+                idx += 1u64
+                while idx < tokens.len() {
+                    let m = parse_uci_move(board, tokens[idx], att)
+                    if m != MOVE_NONE {
+                        let _ = board.do_move(m, z)
+                    }
+                    idx += 1u64
+                }
+            }
+        } else if cmd == "go" {
+            let wtime: u64 = 0u64
+            let btime: u64 = 0u64
+            let winc: u64 = 0u64
+            let binc: u64 = 0u64
+            let movestogo: u64 = 0u64
+            let movetime: u64 = 0u64
+            let max_depth: i32 = 64i32
+            let max_nodes: u64 = 0u64
+            let infinite = false
+
+            let i: u64 = 1u64
+            while i < tokens.len() {
+                let tok = tokens[i]
+                if tok == "wtime" && i + 1u64 < tokens.len() { wtime = std.num.parse_u64(tokens[i + 1u64]) ?? 0u64; i += 2u64 }
+                else if tok == "btime" && i + 1u64 < tokens.len() { btime = std.num.parse_u64(tokens[i + 1u64]) ?? 0u64; i += 2u64 }
+                else if tok == "winc" && i + 1u64 < tokens.len() { winc = std.num.parse_u64(tokens[i + 1u64]) ?? 0u64; i += 2u64 }
+                else if tok == "binc" && i + 1u64 < tokens.len() { binc = std.num.parse_u64(tokens[i + 1u64]) ?? 0u64; i += 2u64 }
+                else if tok == "movestogo" && i + 1u64 < tokens.len() { movestogo = std.num.parse_u64(tokens[i + 1u64]) ?? 0u64; i += 2u64 }
+                else if tok == "movetime" && i + 1u64 < tokens.len() { movetime = std.num.parse_u64(tokens[i + 1u64]) ?? 0u64; i += 2u64 }
+                else if tok == "depth" && i + 1u64 < tokens.len() { max_depth = (std.num.parse_u64(tokens[i + 1u64]) ?? 64u64).to_i32(); i += 2u64 }
+                else if tok == "nodes" && i + 1u64 < tokens.len() { max_nodes = std.num.parse_u64(tokens[i + 1u64]) ?? 0u64; i += 2u64 }
+                else if tok == "infinite" { infinite = true; i += 1u64 }
+                else { i += 1u64 }
+            }
+
+            let soft_ms: u64 = 0u64
+            let hard_ms: u64 = 0u64
+            if movetime > 0u64 {
+                soft_ms = movetime
+                hard_ms = if movetime > 10u64 { movetime - 10u64 } else { movetime }
+            } else if !infinite && (wtime > 0u64 || btime > 0u64) {
+                let my_time = if board.side == WHITE { wtime } else { btime }
+                let my_inc = if board.side == WHITE { winc } else { binc }
+                let overhead: u64 = 25u64
+                let avail = if my_time > overhead { my_time - overhead } else { 1u64 }
+                let mtg = if movestogo > 0u64 { movestogo + 1u64 } else { 28u64 }
+                let base = avail / mtg + (my_inc * 3u64) / 4u64
+                soft_ms = std.num.min<u64>(base, avail / 3u64 + 1u64)
+                hard_ms = std.num.min<u64>((base * 3u64), (avail * 4u64) / 5u64 + 1u64)
+                if soft_ms < 5u64 { soft_ms = 5u64 }
+                if hard_ms < soft_ms { hard_ms = soft_ms }
+            }
+
+            tt.new_search()
+            stop_flag.store(false, std.sync.Ordering.Relaxed)
+            worker.decay_online_weights()
+
+            let limits = SearchLimits {
+                max_depth,
+                max_nodes,
+                soft_ms,
+                hard_ms,
+                infinite,
+                silent: false,
+            }
+
+            let best_m = MOVE_NONE
+            if threads <= 1u64 {
+                let res = search_position(mut worker, mut board, limits, att, z, tt, net, stop_flag)
+                best_m = res.best_move
+            } else {
+                // Lazy SMP: helper threads search into shared lock-free TT while main thread drives time & info
+                let helper_lim = SearchLimits {
+                    max_depth,
+                    max_nodes: 0u64,
+                    soft_ms: 0u64,
+                    hard_ms,
+                    infinite: true,
+                    silent: true,
+                }
+                scope {
+                    let helpers = Vec.new_linear<std.tasks.Task<u32, std.tasks.NoError>>()
+                    for tid in 1..threads {
+                        let h = fork {
+                            let b_copy = board.clone()
+                            let hw = SearchWorker.new(tid, flags)
+                            let hr = search_position(mut hw, mut b_copy, helper_lim, att, z, tt, net, stop_flag)
+                            hr.best_move
+                        }
+                        helpers.push_linear(move h)
+                    }
+                    let main_board = board.clone()
+                    let res = search_position(mut worker, mut main_board, limits, att, z, tt, net, stop_flag)
+                    best_m = res.best_move
+                    stop_flag.store(true, std.sync.Ordering.Relaxed)
+                    std.Vec.drain_with(move helpers) { move h =>
+                        let _ = std.tasks.Task.join_ok(move h)
+                    }
+                }
+            }
+            let bm_str = move_to_uci(best_m)
+            write_line("bestmove $bm_str")
+        } else if cmd == "bench" {
+            let d = if tokens.len() >= 2u64 { (std.num.parse_u64(tokens[1]) ?? 10u64).to_i32() } else { 10i32 }
+            run_bench(d, default_net_path, att, z)
+        } else if cmd == "perft" {
+            let d = if tokens.len() >= 2u64 { std.num.parse_u64(tokens[1]) ?? 5u64 } else { 5u64 }
+            let t0 = std.perf.now_ns()
+            let nodes = perft(mut board, d, att, z)
+            let dt = std.perf.now_ns() - t0
+            let nps = if dt > 0u64 { (nodes * 1000000000u64) / dt } else { 0u64 }
+            write_line("perft($d) = $nodes ($nps nps)")
+        } else if cmd == "eval" {
+            if net.loaded {
+                acc_reset_root(mut worker.acc, net, board)
+            }
+            let ev = eval_pos(mut worker, board, 0u64, att, net, true)
+            write_line("eval: ${ev.score} cp, volatility: ${ev.volatility} cp (nnue=${net.loaded})")
+        } else if cmd == "stop" {
+            stop_flag.store(true, std.sync.Ordering.Relaxed)
+        } else if cmd == "quit" {
+            break
+        }
+    }
+}

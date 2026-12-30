@@ -1,0 +1,196 @@
+namespace crimson
+
+// Lock-free 4-way bucketed Transposition Table using Blood's Atomic<u64>.
+// Each entry = 2 Atomic<u64> (16 bytes): slot0 = key ^ data, slot1 = data.
+// Any torn read across SMP threads fails (slot0 ^ slot1) == key cleanly.
+
+pub const TT_NONE: u8 = 0u8
+pub const TT_UPPER: u8 = 1u8
+pub const TT_LOWER: u8 = 2u8
+pub const TT_EXACT: u8 = 3u8
+
+@derive(Copy)
+pub struct TTProbe {
+    pub hit: bool,
+    pub best_move: u32,
+    pub score: i32,
+    pub static_eval: i32,
+    pub depth: i32,
+    pub bound: u8,
+    pub tt_pv: bool,
+}
+
+pub struct TranspositionTable {
+    pub data: Vec<std.sync.Atomic<u64>>,
+    pub num_buckets: u64,
+    pub mask: u64,
+    pub gen: std.sync.Atomic<u64>,
+}
+
+pub fn TranspositionTable.new(mb: u64) -> TranspositionTable {
+    let clamped_mb = if mb < 1u64 { 1u64 } else if mb > 4096u64 { 4096u64 } else { mb }
+    // Each bucket has 4 entries * 16 bytes = 64 bytes
+    let max_buckets = (clamped_mb * 1024u64 * 1024u64) / 64u64
+    let num_buckets: u64 = 1u64
+    while (num_buckets << 1u64) <= max_buckets {
+        num_buckets <<= 1u64
+    }
+    let total_u64s = num_buckets * 8u64
+    TranspositionTable {
+        data: std.Vec.zeroed_atomic_u64(total_u64s),
+        num_buckets,
+        mask: num_buckets - 1u64,
+        gen: std.sync.Atomic.new<u64>(0u64),
+    }
+}
+
+pub fn TranspositionTable.clear(tt: TranspositionTable) {
+    let n = tt.data.len()
+    for i in 0..n {
+        tt.data[i].store(0u64, std.sync.Ordering.Relaxed)
+    }
+    tt.gen.store(0u64, std.sync.Ordering.Relaxed)
+}
+
+pub fn TranspositionTable.new_search(tt: TranspositionTable) {
+    let g = tt.gen.load(std.sync.Ordering.Relaxed)
+    tt.gen.store((g + 1u64) & 31u64, std.sync.Ordering.Relaxed)
+}
+
+@inline(always)
+@overflow(wrap)
+fn tt_pack(best_move: u32, score: i32, static_eval: i32, depth: i32, bound: u8, tt_pv: bool, gen: u8) -> u64 {
+    let mv_bits = (best_move & 0xffffu32).to_u64()
+    let sc_bits = (score.to_i16().to_u16()).to_u64()
+    let ev_bits = (static_eval.to_i16().to_u16()).to_u64()
+    let d_bits = (if depth < 0i32 { 0i32 } else if depth > 255i32 { 255i32 } else { depth }).to_u64()
+    let pv_bit: u64 = if tt_pv { 1u64 } else { 0u64 }
+    let meta = (bound.to_u64() & 3u64) | (pv_bit << 2u64) | ((gen.to_u64() & 31u64) << 3u64)
+    mv_bits | (sc_bits << 16u64) | (ev_bits << 32u64) | (d_bits << 48u64) | (meta << 56u64)
+}
+
+@inline(always)
+pub fn score_to_tt(score: i32, ply: i32) -> i32 {
+    if score >= SCORE_MATE_IN_MAX { score + ply }
+    else if score <= -SCORE_MATE_IN_MAX { score - ply }
+    else { score }
+}
+
+@inline(always)
+pub fn score_from_tt(score: i32, ply: i32) -> i32 {
+    if score >= SCORE_MATE_IN_MAX { score - ply }
+    else if score <= -SCORE_MATE_IN_MAX { score + ply }
+    else { score }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn TranspositionTable.probe(tt: TranspositionTable, key: u64, ply: i32) -> TTProbe {
+    let bucket = (key & tt.mask) * 8u64
+    for i in 0..4u64 {
+        let base = bucket + i * 2u64
+        let kxor = tt.data[base].load(std.sync.Ordering.Relaxed)
+        let d = tt.data[base + 1u64].load(std.sync.Ordering.Relaxed)
+        if (kxor ^ d) == key && d != 0u64 {
+            let best_move = (d & 0xffffu64).to_u32()
+            let raw_score = ((d >> 16u64) & 0xffffu64).to_u16().to_i16().to_i32()
+            let static_eval = ((d >> 32u64) & 0xffffu64).to_u16().to_i16().to_i32()
+            let depth = ((d >> 48u64) & 0xffu64).to_i32()
+            let meta = ((d >> 56u64) & 0xffu64).to_u8()
+            let bound = meta & 3u8
+            let tt_pv = (meta & 4u8) != 0u8
+            return TTProbe {
+                hit: true,
+                best_move,
+                score: score_from_tt(raw_score, ply),
+                static_eval,
+                depth,
+                bound,
+                tt_pv,
+            }
+        }
+    }
+    TTProbe {
+        hit: false,
+        best_move: MOVE_NONE,
+        score: SCORE_NONE,
+        static_eval: SCORE_NONE,
+        depth: 0i32,
+        bound: TT_NONE,
+        tt_pv: false,
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn TranspositionTable.store(
+    tt: TranspositionTable,
+    key: u64,
+    best_move: u32,
+    score: i32,
+    static_eval: i32,
+    depth: i32,
+    bound: u8,
+    tt_pv: bool,
+    ply: i32,
+) {
+    let cur_gen = tt.gen.load(std.sync.Ordering.Relaxed).to_u8()
+    let bucket = (key & tt.mask) * 8u64
+
+    let replace_idx: u64 = 0u64
+    let replace_score: i32 = 1000000i32
+    let existing_move: u32 = MOVE_NONE
+
+    for i in 0..4u64 {
+        let base = bucket + i * 2u64
+        let kxor = tt.data[base].load(std.sync.Ordering.Relaxed)
+        let d = tt.data[base + 1u64].load(std.sync.Ordering.Relaxed)
+        if d == 0u64 {
+            replace_idx = i
+            break
+        }
+        let e_depth = ((d >> 48u64) & 0xffu64).to_i32()
+        let e_meta = ((d >> 56u64) & 0xffu64).to_u8()
+        let e_gen = (e_meta >> 3u8) & 31u8
+        if (kxor ^ d) == key {
+            existing_move = (d & 0xffffu64).to_u32()
+            // Replace same key unless new is shallow non-exact overwriting much deeper entry
+            if bound == TT_EXACT || depth + 4i32 >= e_depth || e_gen != cur_gen {
+                replace_idx = i
+                break
+            } else {
+                return
+            }
+        }
+        let age_diff = ((cur_gen.to_i32() - e_gen.to_i32()) & 31i32)
+        let quality = e_depth - age_diff * 8i32
+        if quality < replace_score {
+            replace_score = quality
+            replace_idx = i
+        }
+    }
+
+    let final_move = if best_move != MOVE_NONE { best_move } else { existing_move }
+    let packed = tt_pack(final_move, score_to_tt(score, ply), static_eval, depth, bound, tt_pv, cur_gen)
+    let base = bucket + replace_idx * 2u64
+    tt.data[base].store(key ^ packed, std.sync.Ordering.Relaxed)
+    tt.data[base + 1u64].store(packed, std.sync.Ordering.Relaxed)
+}
+
+pub fn TranspositionTable.hashfull(tt: TranspositionTable) -> u64 {
+    let cur_gen = tt.gen.load(std.sync.Ordering.Relaxed).to_u8()
+    let used: u64 = 0u64
+    let sample = if tt.num_buckets < 250u64 { tt.num_buckets } else { 250u64 }
+    for b in 0..sample {
+        for i in 0..4u64 {
+            let d = tt.data[b * 8u64 + i * 2u64 + 1u64].load(std.sync.Ordering.Relaxed)
+            if d != 0u64 {
+                let meta = ((d >> 56u64) & 0xffu64).to_u8()
+                if ((meta >> 3u8) & 31u8) == cur_gen {
+                    used += 1u64
+                }
+            }
+        }
+    }
+    if sample == 0u64 { 0u64 } else { (used * 1000u64) / (sample * 4u64) }
+}

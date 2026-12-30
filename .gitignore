@@ -1,0 +1,18 @@
+# Build artifacts & local toolchains
+bin/
+.tools/
+.bench/
+.venv/
+__pycache__/
+*.pyc
+*.so
+*.profraw
+*.profdata
+*.o
+.DS_Store
+
+# Raw self-play datasets & PyTorch optimizer checkpoints (keep final .cnn weights!)
+data/
+weights/*.pt
+logs/
+/tmp/
