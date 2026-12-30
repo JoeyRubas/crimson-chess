@@ -38,7 +38,7 @@ pub fn compute_check_pin(b: Board, us: u8, att: AttackTables) -> CheckPinInfo {
     let rq = b.pieces[tbase + PT_ROOK.to_u64()] | b.pieces[tbase + PT_QUEEN.to_u64()]
 
     let pinned: u64 = 0u64
-    let snipers = (att.bishop_attacks(ksq, 0u64) & bq) | (att.rook_attacks(ksq, 0u64) & rq)
+    let snipers = (att.bishop_empty[ksq] & bq) | (att.rook_empty[ksq] & rq)
     let s = snipers
     while s != 0u64 {
         let ssq = pop_lsb(mut s)

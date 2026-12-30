@@ -26,6 +26,9 @@ pub struct AttackTables {
     pub file_mask: [u64; 8],
     pub adj_file_mask: [u64; 8],
     pub king_ring: [u64; 64],
+    pub bishop_empty: [u64; 64],
+    pub rook_empty: [u64; 64],
+    pub king_shield_mask: [u64; 128], // [color * 64 + ksq]
 }
 
 @overflow(wrap)
@@ -243,12 +246,25 @@ pub fn AttackTables.init() -> AttackTables {
         passed_mask[64u64 + sq] = span & bf
     }
 
-    // Between and Line tables
+    // Between, Line, Empty-board slider rays, and King shield tables
     let between: [u64; 4096] = [0u64; 4096]
     let line: [u64; 4096] = [0u64; 4096]
+    let bishop_empty: [u64; 64] = [0u64; 64]
+    let rook_empty: [u64; 64] = [0u64; 64]
+    let king_shield_mask: [u64; 128] = [0u64; 128]
     for s1 in 0..64u64 {
         let r1 = rook_attacks_slow(s1, 0u64)
         let b1 = bishop_attacks_slow(s1, 0u64)
+        rook_empty[s1] = r1
+        bishop_empty[s1] = b1
+        let f1 = file_of(s1)
+        let rk1 = rank_of(s1)
+        if rk1 <= 1u64 {
+            king_shield_mask[s1] = (file_mask[f1] | adj_file_mask[f1]) & (0xffu64 << ((rk1 + 1u64) * 8u64))
+        }
+        if rk1 >= 6u64 {
+            king_shield_mask[64u64 + s1] = (file_mask[f1] | adj_file_mask[f1]) & (0xffu64 << ((rk1 - 1u64) * 8u64))
+        }
         for s2 in 0..64u64 {
             if s1 == s2 { continue }
             let bit1 = 1u64 << s1
@@ -290,6 +306,9 @@ pub fn AttackTables.init() -> AttackTables {
         file_mask,
         adj_file_mask,
         king_ring,
+        bishop_empty,
+        rook_empty,
+        king_shield_mask,
     }
 }
 

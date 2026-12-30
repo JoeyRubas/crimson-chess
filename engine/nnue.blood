@@ -637,9 +637,39 @@ pub fn acc_ensure(mut st: AccStack, net: CrimsonNet, b: Board, ply: u64) {
 // =========================================================================
 // INSIGHT #1: Bitboard-Derived Tactical Tension Feature Extractor (96 bits)
 // =========================================================================
+@inline(always)
 @overflow(wrap)
-pub fn extract_tension_features(b: Board, att: AttackTables, mut out_idx: [u8; 96]) -> u64 {
-    let cnt: u64 = 0u64
+fn file_fill(bb: u64) -> u64 {
+    let x = bb | (bb << 8u64) | (bb >> 8u64)
+    let y = x | (x << 16u64) | (x >> 16u64)
+    y | (y << 32u64) | (y >> 32u64)
+}
+
+@inline(always)
+@overflow(wrap)
+fn south_fill(bb: u64) -> u64 {
+    let x = bb | (bb >> 8u64)
+    let y = x | (x >> 16u64)
+    y | (y >> 32u64)
+}
+
+@inline(always)
+@overflow(wrap)
+fn north_fill(bb: u64) -> u64 {
+    let x = bb | (bb << 8u64)
+    let y = x | (x << 16u64)
+    y | (y << 32u64)
+}
+
+@inline(always)
+fn tbit(cond: bool, bit: u64) -> u64 {
+    if cond { 1u64 << bit } else { 0u64 }
+}
+
+// Fast SWAR + branchless bitmask tension extractor: returns (stm_48_bits, ntm_48_bits)
+// Bit-for-bit identical to the 96-bit tactical tension feature set!
+@overflow(wrap)
+pub fn extract_tension_masks(b: Board, att: AttackTables) -> (u64, u64) {
     let all_occ = b.occ[2]
     let wp = b.pieces[WP.to_u64()]
     let bp = b.pieces[BP.to_u64()]
@@ -648,188 +678,219 @@ pub fn extract_tension_features(b: Board, att: AttackTables, mut out_idx: [u8; 9
         ((wp & 0xfefefefefefefefeu64) << 7u64) | ((wp & 0x7f7f7f7f7f7f7f7fu64) << 9u64),
         ((bp & 0xfefefefefefefefeu64) >> 9u64) | ((bp & 0x7f7f7f7f7f7f7f7fu64) >> 7u64),
     ]
+    let n_att: [u64; 2] = [0u64; 2]
+    let b_att: [u64; 2] = [0u64; 2]
     let m_att: [u64; 2] = [0u64; 2]
     let r_att: [u64; 2] = [0u64; 2]
     let q_att: [u64; 2] = [0u64; 2]
     let k_att: [u64; 2] = [att.king[b.king_sq[0].to_u64()], att.king[b.king_sq[1].to_u64()]]
     let all_att: [u64; 2] = [0u64; 2]
     let kring_hits: [u64; 2] = [0u64; 2]
-    let kring_type_mask: [u8; 2] = [0u8; 2]
 
     for c_u in 0..2u64 {
         let base = c_u * 6u64
         let opp_kring = att.king_ring[b.king_sq[c_u ^ 1u64].to_u64()]
+        let kh: u64 = if (p_att[c_u] & opp_kring) != 0u64 { 1u64 } else { 0u64 }
 
-        if (p_att[c_u] & opp_kring) != 0u64 {
-            kring_type_mask[c_u] |= 1u8
-            kring_hits[c_u] += 1u64
-        }
-
+        let na: u64 = 0u64
         let bb = b.pieces[base + PT_KNIGHT.to_u64()]
         while bb != 0u64 {
             let a = att.knight[pop_lsb(mut bb)]
-            m_att[c_u] |= a
-            if (a & opp_kring) != 0u64 { kring_type_mask[c_u] |= 2u8; kring_hits[c_u] += 1u64 }
+            na |= a
+            kh += if (a & opp_kring) != 0u64 { 1u64 } else { 0u64 }
         }
+        let ba: u64 = 0u64
         bb = b.pieces[base + PT_BISHOP.to_u64()]
         while bb != 0u64 {
             let a = att.bishop_attacks(pop_lsb(mut bb), all_occ)
-            m_att[c_u] |= a
-            if (a & opp_kring) != 0u64 { kring_type_mask[c_u] |= 4u8; kring_hits[c_u] += 1u64 }
+            ba |= a
+            kh += if (a & opp_kring) != 0u64 { 1u64 } else { 0u64 }
         }
+        let ra: u64 = 0u64
         bb = b.pieces[base + PT_ROOK.to_u64()]
         while bb != 0u64 {
             let a = att.rook_attacks(pop_lsb(mut bb), all_occ)
-            r_att[c_u] |= a
-            if (a & opp_kring) != 0u64 { kring_type_mask[c_u] |= 8u8; kring_hits[c_u] += 1u64 }
+            ra |= a
+            kh += if (a & opp_kring) != 0u64 { 1u64 } else { 0u64 }
         }
+        let qa: u64 = 0u64
         bb = b.pieces[base + PT_QUEEN.to_u64()]
         while bb != 0u64 {
             let qsq = pop_lsb(mut bb)
             let a = att.rook_attacks(qsq, all_occ) | att.bishop_attacks(qsq, all_occ)
-            q_att[c_u] |= a
-            if (a & opp_kring) != 0u64 { kring_type_mask[c_u] |= 16u8; kring_hits[c_u] += 1u64 }
+            qa |= a
+            kh += if (a & opp_kring) != 0u64 { 1u64 } else { 0u64 }
         }
-        all_att[c_u] = p_att[c_u] | m_att[c_u] | r_att[c_u] | q_att[c_u] | k_att[c_u]
+        n_att[c_u] = na
+        b_att[c_u] = ba
+        let ma = na | ba
+        m_att[c_u] = ma
+        r_att[c_u] = ra
+        q_att[c_u] = qa
+        kring_hits[c_u] = kh
+        all_att[c_u] = p_att[c_u] | ma | ra | qa | k_att[c_u]
     }
+
+    let p_files: [u64; 2] = [file_fill(wp), file_fill(bp)]
+    let out_masks: [u64; 2] = [0u64; 2]
 
     for slot in 0..2u64 {
         let c = if slot == 0u64 { b.side } else { b.side ^ 1u8 }
         let cu = c.to_u64()
         let ou = cu ^ 1u64
         let base = cu * 6u64
-        let off = (slot * 48u64).to_u8()
+        let obase = ou * 6u64
 
         let my_p = b.pieces[base + PT_PAWN.to_u64()]
-        let opp_p = b.pieces[ou * 6u64 + PT_PAWN.to_u64()]
+        let opp_p = b.pieces[obase + PT_PAWN.to_u64()]
         let my_n = b.pieces[base + PT_KNIGHT.to_u64()]
         let my_b = b.pieces[base + PT_BISHOP.to_u64()]
         let my_r = b.pieces[base + PT_ROOK.to_u64()]
         let my_q = b.pieces[base + PT_QUEEN.to_u64()]
+        let ksq = b.king_sq[cu].to_u64()
+        let opp_ksq = b.king_sq[ou].to_u64()
+        let opp_kring = att.king_ring[opp_ksq]
 
-        let hanging = b.occ[cu] & all_att[ou] & (~all_att[cu]) & (~(1u64 << b.king_sq[cu].to_u64()))
-        if (hanging & my_p) != 0u64 { out_idx[cnt] = off + 0u8; cnt += 1u64 }
-        if (hanging & my_n) != 0u64 { out_idx[cnt] = off + 1u8; cnt += 1u64 }
-        if (hanging & my_b) != 0u64 { out_idx[cnt] = off + 2u8; cnt += 1u64 }
-        if (hanging & my_r) != 0u64 { out_idx[cnt] = off + 3u8; cnt += 1u64 }
-        if (hanging & my_q) != 0u64 { out_idx[cnt] = off + 4u8; cnt += 1u64 }
-        if hanging.popcount() >= 2u64 { out_idx[cnt] = off + 5u8; cnt += 1u64 }
+        let mask: u64 = 0u64
 
+        // Hanging pieces (bits 0..5)
+        let hanging = b.occ[cu] & all_att[ou] & (~all_att[cu]) & (~(1u64 << ksq))
+        if hanging != 0u64 {
+            mask |= tbit((hanging & my_p) != 0u64, 0u64)
+            mask |= tbit((hanging & my_n) != 0u64, 1u64)
+            mask |= tbit((hanging & my_b) != 0u64, 2u64)
+            mask |= tbit((hanging & my_r) != 0u64, 3u64)
+            mask |= tbit((hanging & my_q) != 0u64, 4u64)
+            mask |= tbit((hanging & (hanging - 1u64)) != 0u64, 5u64)
+        }
+
+        // Attacked by lesser piece + pawn tension (bits 6..11)
         let lesser_n = my_n & p_att[ou]
         let lesser_b = my_b & p_att[ou]
         let lesser_r = my_r & (p_att[ou] | m_att[ou])
         let lesser_q = my_q & (p_att[ou] | m_att[ou] | r_att[ou])
         let lesser_all = lesser_n | lesser_b | lesser_r | lesser_q
-        if lesser_n != 0u64 { out_idx[cnt] = off + 6u8; cnt += 1u64 }
-        if lesser_b != 0u64 { out_idx[cnt] = off + 7u8; cnt += 1u64 }
-        if lesser_r != 0u64 { out_idx[cnt] = off + 8u8; cnt += 1u64 }
-        if lesser_q != 0u64 { out_idx[cnt] = off + 9u8; cnt += 1u64 }
-        if lesser_all.popcount() >= 2u64 { out_idx[cnt] = off + 10u8; cnt += 1u64 }
-        if (my_p & all_att[ou] & all_att[cu]) != 0u64 { out_idx[cnt] = off + 11u8; cnt += 1u64 }
+        if lesser_all != 0u64 {
+            mask |= tbit(lesser_n != 0u64, 6u64)
+            mask |= tbit(lesser_b != 0u64, 7u64)
+            mask |= tbit(lesser_r != 0u64, 8u64)
+            mask |= tbit(lesser_q != 0u64, 9u64)
+            mask |= tbit((lesser_all & (lesser_all - 1u64)) != 0u64, 10u64)
+        }
+        mask |= tbit((my_p & all_att[ou] & all_att[cu]) != 0u64, 11u64)
 
-        let cpi = compute_check_pin(b, c, att)
-        let pin = cpi.pinned
-        if (pin & my_p) != 0u64 { out_idx[cnt] = off + 12u8; cnt += 1u64 }
-        if (pin & my_n) != 0u64 { out_idx[cnt] = off + 13u8; cnt += 1u64 }
-        if (pin & my_b) != 0u64 { out_idx[cnt] = off + 14u8; cnt += 1u64 }
-        if (pin & my_r) != 0u64 { out_idx[cnt] = off + 15u8; cnt += 1u64 }
-        if (pin & my_q) != 0u64 { out_idx[cnt] = off + 16u8; cnt += 1u64 }
-
-        let km = kring_type_mask[cu]
-        if (km & 1u8) != 0u8 { out_idx[cnt] = off + 17u8; cnt += 1u64 }
-        if (km & 2u8) != 0u8 { out_idx[cnt] = off + 18u8; cnt += 1u64 }
-        if (km & 4u8) != 0u8 { out_idx[cnt] = off + 19u8; cnt += 1u64 }
-        if (km & 8u8) != 0u8 { out_idx[cnt] = off + 20u8; cnt += 1u64 }
-        if (km & 16u8) != 0u8 { out_idx[cnt] = off + 21u8; cnt += 1u64 }
-        if kring_hits[cu] >= 2u64 { out_idx[cnt] = off + 22u8; cnt += 1u64 }
-        if kring_hits[cu] >= 3u64 { out_idx[cnt] = off + 23u8; cnt += 1u64 }
-
-        let pp = my_p
-        let pass_ranks: u8 = 0u8
-        let any_unblocked = false
-        let any_defended = false
-        let any_connected_pass = false
-        let pass_cnt: u64 = 0u64
-        while pp != 0u64 {
-            let sq = pop_lsb(mut pp)
-            if (att.passed_mask[cu * 64u64 + sq] & opp_p) == 0u64 {
-                pass_cnt += 1u64
-                let rr = rel_rank(c, sq)
-                if rr >= 1i32 && rr <= 6i32 {
-                    pass_ranks |= (1u8 << (rr - 1i32).to_u8())
+        // Pinned pieces (bits 12..16) — fast ray filter, zero compute_check_pin overhead!
+        let opp_bq = b.pieces[obase + PT_BISHOP.to_u64()] | b.pieces[obase + PT_QUEEN.to_u64()]
+        let opp_rq = b.pieces[obase + PT_ROOK.to_u64()] | b.pieces[obase + PT_QUEEN.to_u64()]
+        let snipers = (att.bishop_empty[ksq] & opp_bq) | (att.rook_empty[ksq] & opp_rq)
+        if snipers != 0u64 {
+            let pin: u64 = 0u64
+            let my_occ = b.occ[cu]
+            let s = snipers
+            while s != 0u64 {
+                let ssq = pop_lsb(mut s)
+                let bo = att.between[ksq * 64u64 + ssq] & all_occ
+                if bo != 0u64 && (bo & (bo - 1u64)) == 0u64 {
+                    pin |= bo & my_occ
                 }
-                let fwd = if c == WHITE { sq + 8u64 } else { sq - 8u64 }
-                if (all_occ & (1u64 << fwd)) == 0u64 { any_unblocked = true }
-                if (all_att[cu] & (1u64 << sq)) != 0u64 { any_defended = true }
-                if (att.adj_file_mask[file_of(sq)] & my_p) != 0u64 { any_connected_pass = true }
+            }
+            if pin != 0u64 {
+                mask |= tbit((pin & my_p) != 0u64, 12u64)
+                mask |= tbit((pin & my_n) != 0u64, 13u64)
+                mask |= tbit((pin & my_b) != 0u64, 14u64)
+                mask |= tbit((pin & my_r) != 0u64, 15u64)
+                mask |= tbit((pin & my_q) != 0u64, 16u64)
             }
         }
-        for rbit in 0..6u8 {
-            if (pass_ranks & (1u8 << rbit)) != 0u8 {
-                out_idx[cnt] = off + 24u8 + rbit
-                cnt += 1u64
-            }
-        }
-        if any_unblocked { out_idx[cnt] = off + 30u8; cnt += 1u64 }
-        if any_defended { out_idx[cnt] = off + 31u8; cnt += 1u64 }
-        if any_connected_pass { out_idx[cnt] = off + 32u8; cnt += 1u64 }
-        if pass_cnt >= 2u64 { out_idx[cnt] = off + 33u8; cnt += 1u64 }
 
-        let r_open = false
-        let r_semi = false
-        let r_7th = false
-        let r_doubled = false
-        let rks = my_r
-        let r_files: u8 = 0u8
-        while rks != 0u64 {
-            let rsq = pop_lsb(mut rks)
-            let rf = file_of(rsq)
-            let fmask = att.file_mask[rf]
-            if (fmask & my_p) == 0u64 {
-                if (fmask & opp_p) == 0u64 { r_open = true } else { r_semi = true }
-            }
-            if rel_rank(c, rsq) == 6i32 { r_7th = true }
-            let fbit = 1u8 << rf.to_u8()
-            if (r_files & fbit) != 0u8 { r_doubled = true }
-            r_files |= fbit
+        // King ring attacks (bits 17..23)
+        let kh = kring_hits[cu]
+        if kh != 0u64 {
+            mask |= tbit((p_att[cu] & opp_kring) != 0u64, 17u64)
+            mask |= tbit((n_att[cu] & opp_kring) != 0u64, 18u64)
+            mask |= tbit((b_att[cu] & opp_kring) != 0u64, 19u64)
+            mask |= tbit((r_att[cu] & opp_kring) != 0u64, 20u64)
+            mask |= tbit((q_att[cu] & opp_kring) != 0u64, 21u64)
+            mask |= tbit(kh >= 2u64, 22u64)
+            mask |= tbit(kh >= 3u64, 23u64)
         }
-        if r_open { out_idx[cnt] = off + 34u8; cnt += 1u64 }
-        if r_semi { out_idx[cnt] = off + 35u8; cnt += 1u64 }
-        if r_7th { out_idx[cnt] = off + 36u8; cnt += 1u64 }
-        if r_doubled { out_idx[cnt] = off + 37u8; cnt += 1u64 }
 
-        if my_b.popcount() >= 2u64 { out_idx[cnt] = off + 38u8; cnt += 1u64 }
+        // Passed pawns via SWAR fill — ZERO per-pawn loops! (bits 24..33)
+        let my_pf = p_files[cu]
+        let opp_pf = p_files[ou]
+        let opp_ahead = if c == WHITE { south_fill(opp_p >> 8u64) } else { north_fill(opp_p << 8u64) }
+        let opp_span = opp_ahead | ((opp_ahead & 0xfefefefefefefefeu64) >> 1u64) | ((opp_ahead & 0x7f7f7f7f7f7f7f7fu64) << 1u64)
+        let passed = my_p & (~opp_span)
+        if passed != 0u64 {
+            if c == WHITE {
+                mask |= tbit((passed & 0x000000000000ff00u64) != 0u64, 24u64)
+                mask |= tbit((passed & 0x0000000000ff0000u64) != 0u64, 25u64)
+                mask |= tbit((passed & 0x00000000ff000000u64) != 0u64, 26u64)
+                mask |= tbit((passed & 0x000000ff00000000u64) != 0u64, 27u64)
+                mask |= tbit((passed & 0x0000ff0000000000u64) != 0u64, 28u64)
+                mask |= tbit((passed & 0x00ff000000000000u64) != 0u64, 29u64)
+                mask |= tbit(((passed << 8u64) & (~all_occ)) != 0u64, 30u64)
+            } else {
+                mask |= tbit((passed & 0x00ff000000000000u64) != 0u64, 24u64)
+                mask |= tbit((passed & 0x0000ff0000000000u64) != 0u64, 25u64)
+                mask |= tbit((passed & 0x000000ff00000000u64) != 0u64, 26u64)
+                mask |= tbit((passed & 0x00000000ff000000u64) != 0u64, 27u64)
+                mask |= tbit((passed & 0x0000000000ff0000u64) != 0u64, 28u64)
+                mask |= tbit((passed & 0x000000000000ff00u64) != 0u64, 29u64)
+                mask |= tbit(((passed >> 8u64) & (~all_occ)) != 0u64, 30u64)
+            }
+            mask |= tbit((passed & all_att[cu]) != 0u64, 31u64)
+            let adj_my_pf = ((my_pf & 0xfefefefefefefefeu64) >> 1u64) | ((my_pf & 0x7f7f7f7f7f7f7f7fu64) << 1u64)
+            mask |= tbit((passed & adj_my_pf) != 0u64, 32u64)
+            mask |= tbit((passed & (passed - 1u64)) != 0u64, 33u64)
+        }
+
+        // Rook files & 7th rank & doubled via SWAR — ZERO rook loops! (bits 34..37)
+        if my_r != 0u64 {
+            mask |= tbit((my_r & (~(my_pf | opp_pf))) != 0u64, 34u64)
+            mask |= tbit((my_r & (~my_pf) & opp_pf) != 0u64, 35u64)
+            mask |= tbit((my_r & (if c == WHITE { 0x00ff000000000000u64 } else { 0x000000000000ff00u64 })) != 0u64, 36u64)
+            mask |= tbit((my_r & north_fill(my_r << 8u64)) != 0u64, 37u64)
+        }
+
+        // Bishop pair, knight outpost, battery on enemy king, queen presence (bits 38..41)
+        mask |= tbit((my_b & (my_b - 1u64)) != 0u64, 38u64)
         let outposts = my_n & p_att[cu] & (~p_att[ou]) & (if c == WHITE { 0x0000ffffff000000u64 } else { 0x000000ffffff0000u64 })
-        if outposts != 0u64 { out_idx[cnt] = off + 39u8; cnt += 1u64 }
-        let opp_ksq = b.king_sq[ou].to_u64()
-        let king_diag = att.bishop_attacks(opp_ksq, 0u64)
-        let king_orth = att.rook_attacks(opp_ksq, 0u64)
-        if (((my_b | my_q) & king_diag).popcount() >= 2u64) || (((my_r | my_q) & king_orth).popcount() >= 2u64) {
-            out_idx[cnt] = off + 40u8
-            cnt += 1u64
-        }
-        if my_q != 0u64 { out_idx[cnt] = off + 41u8; cnt += 1u64 }
+        mask |= tbit(outposts != 0u64, 39u64)
+        let diag_bat = (my_b | my_q) & att.bishop_empty[opp_ksq]
+        let orth_bat = (my_r | my_q) & att.rook_empty[opp_ksq]
+        mask |= tbit(((diag_bat & (diag_bat - 1u64)) | (orth_bat & (orth_bat - 1u64))) != 0u64, 40u64)
+        mask |= tbit(my_q != 0u64, 41u64)
 
-        if cpi.checkers != 0u64 { out_idx[cnt] = off + 42u8; cnt += 1u64 }
-        let ksq = b.king_sq[cu].to_u64()
-        let krr = rel_rank(c, ksq)
-        let shield_cnt: u64 = if krr <= 1i32 {
-            let sr = if c == WHITE { rank_of(ksq) + 1u64 } else { rank_of(ksq) - 1u64 }
-            let sm = (att.file_mask[file_of(ksq)] | att.adj_file_mask[file_of(ksq)]) & (0xffu64 << (sr * 8u64))
-            (sm & my_p).popcount()
-        } else {
-            0u64
-        }
-        if shield_cnt == 0u64 { out_idx[cnt] = off + 43u8; cnt += 1u64 }
-        else if shield_cnt == 1u64 { out_idx[cnt] = off + 44u8; cnt += 1u64 }
-        else { out_idx[cnt] = off + 45u8; cnt += 1u64 }
+        // Check, king shield, castling rights, minor imbalance (bits 42..47)
+        mask |= tbit((all_att[ou] & (1u64 << ksq)) != 0u64, 42u64)
+        let shield_cnt = (att.king_shield_mask[cu * 64u64 + ksq] & my_p).popcount()
+        if shield_cnt == 0u64 { mask |= 1u64 << 43u64 }
+        else if shield_cnt == 1u64 { mask |= 1u64 << 44u64 }
+        else { mask |= 1u64 << 45u64 }
 
         let has_castle = if c == WHITE { (b.castling & (CASTLE_WK | CASTLE_WQ)) != 0u8 } else { (b.castling & (CASTLE_BK | CASTLE_BQ)) != 0u8 }
-        if has_castle { out_idx[cnt] = off + 46u8; cnt += 1u64 }
-        if (my_b != 0u64 && my_n == 0u64) || (my_n != 0u64 && my_b == 0u64) {
-            out_idx[cnt] = off + 47u8
-            cnt += 1u64
-        }
+        mask |= tbit(has_castle, 46u64)
+        mask |= tbit((my_b != 0u64) != (my_n != 0u64), 47u64)
+
+        out_masks[slot] = mask
+    }
+    (out_masks[0], out_masks[1])
+}
+
+@overflow(wrap)
+pub fn extract_tension_features(b: Board, att: AttackTables, mut out_idx: [u8; 96]) -> u64 {
+    let masks = extract_tension_masks(b, att)
+    let cnt: u64 = 0u64
+    let m0 = masks.0
+    while m0 != 0u64 {
+        out_idx[cnt] = pop_lsb(mut m0).to_u8()
+        cnt += 1u64
+    }
+    let m1 = masks.1
+    while m1 != 0u64 {
+        out_idx[cnt] = (48u64 + pop_lsb(mut m1)).to_u8()
+        cnt += 1u64
     }
     cnt
 }
@@ -945,15 +1006,23 @@ pub fn nnue_evaluate(
     let val_scaled = (wide_raw / 255i32) + net.out_b[out_bucket]
 
     // 2. Insight #1: Bitboard-Derived Tactical Tension direct value contribution
-    let t_idx: [u8; 96] = [0u8; 96]
-    let t_cnt: u64 = 0u64
+    let t_m0: u64 = 0u64
+    let t_m1: u64 = 0u64
     if flags.use_tension {
-        t_cnt = extract_tension_features(b, att, mut t_idx)
+        let tm = extract_tension_masks(b, att)
+        t_m0 = tm.0
+        t_m1 = tm.1
         let tvw = net.tension_val_w.view_of()
         let tv_base = out_bucket * NN_TENSION_IN
         let t_sum: i32 = 0i32
-        for k in 0..t_cnt {
-            t_sum += tvw[tv_base + t_idx[k].to_u64()].to_i32()
+        let m0 = t_m0
+        while m0 != 0u64 {
+            t_sum += tvw[tv_base + pop_lsb(mut m0)].to_i32()
+        }
+        let tv_base1 = tv_base + 48u64
+        let m1 = t_m1
+        while m1 != 0u64 {
+            t_sum += tvw[tv_base1 + pop_lsb(mut m1)].to_i32()
         }
         val_scaled += t_sum << 6i32
     }
@@ -970,35 +1039,35 @@ pub fn nnue_evaluate(
 
     // 3. Main-search Auxiliary L2 (16 neurons): takes STM's spatial accumulator stm[0..256] + Tactical Tension
     let act_stm: [u8; 256] = [0u8; 256]
-    let vzero = std.simd.i16x8.splat(0i16)
-    let v255 = std.simd.i16x8.splat(255i16)
+    let vzero = std.simd.i16x16.splat(0i16)
+    let v255 = std.simd.i16x16.splat(255i16)
     let idx: u64 = 0u64
     while idx < NN_HALF {
-        let vs = std.simd.i16x8.min(std.simd.i16x8.max(std.simd.i16x8.load_slice(stm, idx), vzero), v255)
-        let sa = std.simd.i16x8.to_array(vs)
-        for k in 0..8u64 {
+        let vs = std.simd.i16x16.min(std.simd.i16x16.max(std.simd.i16x16.load_slice(stm, idx), vzero), v255)
+        let sa = std.simd.i16x16.to_array(vs)
+        for k in 0..16u64 {
             act_stm[idx + k] = sa[k].to_u8()
         }
-        idx += 8u64
+        idx += 16u64
     }
 
     let z2_pre: [i32; 16] = [0i32; 16]
     l1_matvec_16_deep(act_stm, net.l1_w.view_of(), net.l1_b.view_of(), mut z2_pre)
 
-    if flags.use_tension && t_cnt > 0u64 {
+    if flags.use_tension && ((t_m0 | t_m1) != 0u64) {
         let tw = net.tension_l2_w.view_of()
-        let tsum0 = std.simd.i16x8.splat(0i16)
-        let tsum1 = std.simd.i16x8.splat(0i16)
-        for k in 0..t_cnt {
-            let row = t_idx[k].to_u64() * 16u64
-            tsum0 = std.simd.i16x8.wrapping_add(tsum0, std.simd.i16x8.load_slice(tw, row))
-            tsum1 = std.simd.i16x8.wrapping_add(tsum1, std.simd.i16x8.load_slice(tw, row + 8u64))
+        let tsum = std.simd.i16x16.splat(0i16)
+        let m0 = t_m0
+        while m0 != 0u64 {
+            tsum = std.simd.i16x16.wrapping_add(tsum, std.simd.i16x16.load_slice(tw, pop_lsb(mut m0) * 16u64))
         }
-        let a0 = std.simd.i16x8.to_array(tsum0)
-        let a1 = std.simd.i16x8.to_array(tsum1)
-        for j in 0..8u64 {
-            z2_pre[j] += a0[j].to_i32() << 6i32
-            z2_pre[8u64 + j] += a1[j].to_i32() << 6i32
+        let m1 = t_m1
+        while m1 != 0u64 {
+            tsum = std.simd.i16x16.wrapping_add(tsum, std.simd.i16x16.load_slice(tw, (48u64 + pop_lsb(mut m1)) * 16u64))
+        }
+        let ta = std.simd.i16x16.to_array(tsum)
+        for j in 0..16u64 {
+            z2_pre[j] += ta[j].to_i32() << 6i32
         }
     }
 
