@@ -121,9 +121,12 @@ pub struct SearchWorker {
     pub latent_stack: Vec<f32>,       // MAX_PLY * NN_MAX_LATENT
     pub latent_valid: [bool; 128],
 
-    // Insight #4: Per-ply factorized policy logits (from/to square heatmaps + legal-quiet mean)
+    // Insight #4: Per-ply factorized bilinear policy logits (marginal + optional Rank-4 U/V factors)
     pub policy_from: Vec<i16>,        // MAX_PLY * 64
     pub policy_to: Vec<i16>,          // MAX_PLY * 64
+    pub policy_u: Vec<i16>,           // MAX_PLY * 256 (v8 rank-4 from factors)
+    pub policy_v: Vec<i16>,           // MAX_PLY * 256 (v8 rank-4 to factors)
+    pub policy_r4: [bool; 128],
     pub policy_mean: [i32; 128],
     pub policy_valid: [bool; 128],
 }
@@ -178,6 +181,9 @@ pub fn SearchWorker.new(thread_id: u64, flags: InsightFlags) -> SearchWorker {
         latent_valid: [false; 128],
         policy_from: Vec.filled<i16>(MAX_PLY * 64u64, 0i16),
         policy_to: Vec.filled<i16>(MAX_PLY * 64u64, 0i16),
+        policy_u: Vec.filled<i16>(MAX_PLY * 256u64, 0i16),
+        policy_v: Vec.filled<i16>(MAX_PLY * 256u64, 0i16),
+        policy_r4: [false; 128],
         policy_mean: [0i32; 128],
         policy_valid: [false; 128],
     }
@@ -330,7 +336,17 @@ fn get_policy_logit(w: SearchWorker, side: u8, ksq: u8, m: u32, ply: u64) -> i32
         let mirror = if (ksq_rel & 7u64) >= 4u64 { 7u64 } else { 0u64 }
         let from = (move_from(m) ^ flip) ^ mirror
         let to = (move_to(m) ^ flip) ^ mirror
-        w.policy_from[ply * 64u64 + from].to_i32() + w.policy_to[ply * 64u64 + to].to_i32()
+        let base = w.policy_from[ply * 64u64 + from].to_i32() + w.policy_to[ply * 64u64 + to].to_i32()
+        if w.policy_r4[ply] {
+            let p256 = ply * 256u64
+            let dot = w.policy_u[p256 + from].to_i32() * w.policy_v[p256 + to].to_i32()
+                + w.policy_u[p256 + 64u64 + from].to_i32() * w.policy_v[p256 + 64u64 + to].to_i32()
+                + w.policy_u[p256 + 128u64 + from].to_i32() * w.policy_v[p256 + 128u64 + to].to_i32()
+                + w.policy_u[p256 + 192u64 + from].to_i32() * w.policy_v[p256 + 192u64 + to].to_i32()
+            base + (dot >> 6i32)
+        } else {
+            base
+        }
     } else {
         0i32
     }
@@ -864,12 +880,16 @@ fn alphabeta(
     if net.loaded && w.flags.use_policy_head && w.latent_valid[ply] && depth >= 4i32 && !in_chk {
         let z_off = ply * NN_MAX_LATENT
         let p_off = ply * 64u64
+        let p256 = ply * 256u64
         nnue_compute_policy(
             net,
             w.latent_stack.view_of()[z_off..(z_off + NN_MAX_LATENT)],
             mut w.policy_from.slice_mut(p_off, p_off + 64u64),
             mut w.policy_to.slice_mut(p_off, p_off + 64u64),
+            mut w.policy_u.slice_mut(p256, p256 + 256u64),
+            mut w.policy_v.slice_mut(p256, p256 + 256u64),
         )
+        w.policy_r4[ply] = net.has_pol_r4
         w.policy_valid[ply] = true
     }
 

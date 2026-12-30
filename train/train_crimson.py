@@ -101,11 +101,18 @@ class CrimsonNetV2(nn.Module):
         self.vol_w = nn.Parameter(torch.randn(L2) * 0.04)
         self.vol_b = nn.Parameter(torch.tensor(0.60))
 
-        # Insight #4: Factorized Bilinear Policy Head (16 -> 64 from, 64 to)
+        # Insight #4: Factorized Bilinear Policy Head (16 -> 64 from, 64 to + optional Rank-4 joint U/V!)
         self.pol_from_w = nn.Parameter(torch.randn(L2, 64) * 0.08)
         self.pol_from_b = nn.Parameter(torch.zeros(64))
         self.pol_to_w = nn.Parameter(torch.randn(L2, 64) * 0.08)
         self.pol_to_b = nn.Parameter(torch.zeros(64))
+        if self.pol_r4:
+            self.pol_u_w = nn.Parameter(torch.randn(L2, 256) * 0.06)
+            self.pol_u_b = nn.Parameter(torch.zeros(256))
+            self.pol_v_w = nn.Parameter(torch.randn(L2, 256) * 0.06)
+            self.pol_v_b = nn.Parameter(torch.zeros(256))
+        else:
+            self.pol_u_w = self.pol_u_b = self.pol_v_w = self.pol_v_b = None
 
     def _embed_sum(self, idx):
         is_pad = (idx == FT_IN)
@@ -139,6 +146,10 @@ class CrimsonNetV2(nn.Module):
         vol_pred = F.linear(z2, self.vol_w.unsqueeze(0), self.vol_b.unsqueeze(0)).squeeze(-1)
         pol_from = z2 @ self.pol_from_w + self.pol_from_b
         pol_to = z2 @ self.pol_to_w + self.pol_to_b
+        if self.pol_r4:
+            u4 = (z2 @ self.pol_u_w + self.pol_u_b).view(-1, 4, 64)
+            v4 = (z2 @ self.pol_v_w + self.pol_v_b).view(-1, 4, 64)
+            return val_raw, val_main, vol_pred, (pol_from, pol_to, u4, v4), pol_to
 
         return val_raw, val_main, vol_pred, pol_from, pol_to
 
@@ -161,6 +172,11 @@ class CrimsonNetV2(nn.Module):
         self.vol_w.clamp_(-8.0, 8.0)
         self.pol_from_w.clamp_(-7.9, 7.9)
         self.pol_to_w.clamp_(-7.9, 7.9)
+        if self.pol_r4:
+            self.pol_u_w.clamp_(-7.9, 7.9)
+            self.pol_v_w.clamp_(-7.9, 7.9)
+            self.pol_u_b.clamp_(-16.0, 16.0)
+            self.pol_v_b.clamp_(-16.0, 16.0)
 
     @torch.no_grad()
     def export_cnn(self, path):
@@ -296,6 +312,10 @@ class CrimsonNetV5(nn.Module):
         vol_pred = F.linear(z2, self.vol_w.unsqueeze(0), self.vol_b.unsqueeze(0)).squeeze(-1)
         pol_from = z2 @ self.pol_from_w + self.pol_from_b
         pol_to = z2 @ self.pol_to_w + self.pol_to_b
+        if self.pol_r4:
+            u4 = (z2 @ self.pol_u_w + self.pol_u_b).view(-1, 4, 64)
+            v4 = (z2 @ self.pol_v_w + self.pol_v_b).view(-1, 4, 64)
+            return val_raw, val_main, vol_pred, (pol_from, pol_to, u4, v4), pol_to
 
         return val_raw, val_main, vol_pred, pol_from, pol_to
 
@@ -318,6 +338,11 @@ class CrimsonNetV5(nn.Module):
         self.vol_w.clamp_(-8.0, 8.0)
         self.pol_from_w.clamp_(-7.9, 7.9)
         self.pol_to_w.clamp_(-7.9, 7.9)
+        if self.pol_r4:
+            self.pol_u_w.clamp_(-7.9, 7.9)
+            self.pol_v_w.clamp_(-7.9, 7.9)
+            self.pol_u_b.clamp_(-16.0, 16.0)
+            self.pol_v_b.clamp_(-16.0, 16.0)
 
     @torch.no_grad()
     def export_cnn(self, path):
@@ -373,7 +398,7 @@ class CrimsonNetV6(nn.Module):
       - Keeps ultra-fast L2 = 16 hardware i8x32.sdot main-search deep residual head (zero NPS cliff!)
       - Full 5-insight architecture: Tension, Volatility, Perspective-Split Online Adapt, Policy, Cross-Bilinear!
     """
-    def __init__(self, ft_buckets=16, ft_out=512):
+    def __init__(self, ft_buckets=16, ft_out=512, pol_r4=False):
         super().__init__()
         assert ft_buckets in (8, 16, 32)
         assert ft_out in (512, 768)
@@ -384,6 +409,7 @@ class CrimsonNetV6(nn.Module):
         self.l1_in = self.half * 3
         self.l1_deep = self.half
         self.use_zone = (ft_buckets == 32)
+        self.pol_r4 = pol_r4
 
         self.ft_shared = nn.EmbeddingBag(FT_SHARED + 1, ft_out, mode="sum", padding_idx=FT_SHARED)
         self.ft_zone = nn.EmbeddingBag(8 * FT_SHARED + 1, ft_out, mode="sum", padding_idx=8 * FT_SHARED) if self.use_zone else None
@@ -421,11 +447,18 @@ class CrimsonNetV6(nn.Module):
         self.vol_w = nn.Parameter(torch.randn(L2) * 0.04)
         self.vol_b = nn.Parameter(torch.tensor(0.60))
 
-        # Insight #4: Factorized Bilinear Policy Head (16 -> 64 from, 64 to)
+        # Insight #4: Factorized Bilinear Policy Head (16 -> 64 from, 64 to + optional Rank-4 joint U/V!)
         self.pol_from_w = nn.Parameter(torch.randn(L2, 64) * 0.08)
         self.pol_from_b = nn.Parameter(torch.zeros(64))
         self.pol_to_w = nn.Parameter(torch.randn(L2, 64) * 0.08)
         self.pol_to_b = nn.Parameter(torch.zeros(64))
+        if self.pol_r4:
+            self.pol_u_w = nn.Parameter(torch.randn(L2, 256) * 0.06)
+            self.pol_u_b = nn.Parameter(torch.zeros(256))
+            self.pol_v_w = nn.Parameter(torch.randn(L2, 256) * 0.06)
+            self.pol_v_b = nn.Parameter(torch.zeros(256))
+        else:
+            self.pol_u_w = self.pol_u_b = self.pol_v_w = self.pol_v_b = None
 
     def _embed_sum(self, idx):
         is_pad = (idx == self.ft_in)
@@ -464,6 +497,10 @@ class CrimsonNetV6(nn.Module):
         vol_pred = F.linear(z2, self.vol_w.unsqueeze(0), self.vol_b.unsqueeze(0)).squeeze(-1)
         pol_from = z2 @ self.pol_from_w + self.pol_from_b
         pol_to = z2 @ self.pol_to_w + self.pol_to_b
+        if self.pol_r4:
+            u4 = (z2 @ self.pol_u_w + self.pol_u_b).view(-1, 4, 64)
+            v4 = (z2 @ self.pol_v_w + self.pol_v_b).view(-1, 4, 64)
+            return val_raw, val_main, vol_pred, (pol_from, pol_to, u4, v4), pol_to
 
         return val_raw, val_main, vol_pred, pol_from, pol_to
 
@@ -490,6 +527,11 @@ class CrimsonNetV6(nn.Module):
         self.vol_w.clamp_(-8.0, 8.0)
         self.pol_from_w.clamp_(-7.9, 7.9)
         self.pol_to_w.clamp_(-7.9, 7.9)
+        if self.pol_r4:
+            self.pol_u_w.clamp_(-7.9, 7.9)
+            self.pol_v_w.clamp_(-7.9, 7.9)
+            self.pol_u_b.clamp_(-16.0, 16.0)
+            self.pol_v_b.clamp_(-16.0, 16.0)
 
     @torch.no_grad()
     def export_cnn(self, path):
@@ -515,8 +557,10 @@ class CrimsonNetV6(nn.Module):
         dv_folded = self.deep_val_shared.unsqueeze(0) + self.deep_val_delta
 
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        magic = b"CRMN0008" if self.pol_r4 else b"CRMN0006"
+        ver = 8 if self.pol_r4 else 6
         header = struct.pack(
-            "<8s6I", b"CRMN0006", 6, self.ft_buckets, self.ft_out, L2, TENSION_IN, OUT_BUCKETS,
+            "<8s6I", magic, ver, self.ft_buckets, self.ft_out, L2, TENSION_IN, OUT_BUCKETS,
         )
         with open(path, "wb") as f:
             f.write(header)
@@ -535,8 +579,14 @@ class CrimsonNetV6(nn.Module):
             f.write(q_i16(self.pol_from_b, 16.0).tobytes())
             f.write(q_i8(self.pol_to_w, 16.0).tobytes())
             f.write(q_i16(self.pol_to_b, 16.0).tobytes())
+            if self.pol_r4:
+                f.write(q_i8(self.pol_u_w, 16.0).tobytes())
+                f.write(q_i16(self.pol_u_b, 16.0).tobytes())
+                f.write(q_i8(self.pol_v_w, 16.0).tobytes())
+                f.write(q_i16(self.pol_v_b, 16.0).tobytes())
         sz = os.path.getsize(path)
-        print(f"Exported {path} (CRMN0006 {self.ft_buckets}B x {self.ft_out}FT, {sz:,} bytes)")
+        tag = f"CRMN0008 R4-BilinPol" if self.pol_r4 else "CRMN0006"
+        print(f"Exported {path} ({tag} {self.ft_buckets}B x {self.ft_out}FT, {sz:,} bytes)")
 
 
 class CrimsonNetV7(nn.Module):
@@ -628,6 +678,10 @@ class CrimsonNetV7(nn.Module):
         vol_pred = F.linear(z2, self.vol_w.unsqueeze(0), self.vol_b.unsqueeze(0)).squeeze(-1)
         pol_from = z2 @ self.pol_from_w + self.pol_from_b
         pol_to = z2 @ self.pol_to_w + self.pol_to_b
+        if self.pol_r4:
+            u4 = (z2 @ self.pol_u_w + self.pol_u_b).view(-1, 4, 64)
+            v4 = (z2 @ self.pol_v_w + self.pol_v_b).view(-1, 4, 64)
+            return val_raw, val_main, vol_pred, (pol_from, pol_to, u4, v4), pol_to
 
         return val_raw, val_main, vol_pred, pol_from, pol_to
 
@@ -654,6 +708,11 @@ class CrimsonNetV7(nn.Module):
         self.vol_w.clamp_(-8.0, 8.0)
         self.pol_from_w.clamp_(-7.9, 7.9)
         self.pol_to_w.clamp_(-7.9, 7.9)
+        if self.pol_r4:
+            self.pol_u_w.clamp_(-7.9, 7.9)
+            self.pol_v_w.clamp_(-7.9, 7.9)
+            self.pol_u_b.clamp_(-16.0, 16.0)
+            self.pol_v_b.clamp_(-16.0, 16.0)
 
     @torch.no_grad()
     def export_cnn(self, path):
@@ -707,7 +766,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", nargs="+", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--arch", choices=["v4", "v5", "v6", "v7"], default="v7")
+    ap.add_argument("--arch", choices=["v4", "v5", "v6", "v7", "v8"], default="v8")
     ap.add_argument("--ft-buckets", type=int, choices=[8, 16, 32], default=16)
     ap.add_argument("--ft-out", type=int, choices=[512, 768], default=512)
     ap.add_argument("--phase-wdl", action="store_true", help="Use phase-adaptive WDL blend (higher game outcome weight in endgame)")
@@ -803,7 +862,7 @@ def main():
     pt_np = np.empty((B,), dtype=np.int64)
     qt_np = np.empty((B,), dtype=np.float32)
 
-    ft_buckets_eff = args.ft_buckets if args.arch in ("v6", "v7") else 8
+    ft_buckets_eff = args.ft_buckets if args.arch in ("v6", "v7", "v8") else 8
     def decode_to_device(idx_slice):
         b = len(idx_slice)
         idx_c = np.ascontiguousarray(idx_slice, dtype=np.int64)
@@ -834,7 +893,9 @@ def main():
             torch.from_numpy(qt_np[:b]).to(device),
         )
 
-    if args.arch == "v7":
+    if args.arch == "v8":
+        model = CrimsonNetV6(ft_buckets=args.ft_buckets, ft_out=args.ft_out, pol_r4=True).to(device)
+    elif args.arch == "v7":
         model = CrimsonNetV7(ft_buckets=args.ft_buckets).to(device)
     elif args.arch == "v6":
         model = CrimsonNetV6(ft_buckets=args.ft_buckets, ft_out=args.ft_out).to(device)
@@ -895,9 +956,14 @@ def main():
         vol_target = torch.clamp(vol / 100.0 + outcome_surprise, 0.15, 2.60)
         vol_loss = F.smooth_l1_loss(vol_pred, vol_target)
 
-        # Insight #4 Factorized Policy Loss (horizontally king-mirrored + emphasized on quiet moves!)
+        # Insight #4 Factorized Policy Loss (marginal or true Rank-4 joint 4096-way bilinear!)
         pol_w = 0.30 + 0.70 * qt
-        pol_ce = 0.5 * (F.cross_entropy(pol_from, pf, reduction="none") + F.cross_entropy(pol_to, pt, reduction="none"))
+        if isinstance(pol_from, tuple):
+            u0, v0, u4, v4 = pol_from
+            logits_4096 = (u0.unsqueeze(2) + v0.unsqueeze(1) + 0.25 * torch.einsum("brf,brt->bft", u4, v4)).reshape(-1, 4096)
+            pol_ce = 0.5 * F.cross_entropy(logits_4096, pf * 64 + pt, reduction="none")
+        else:
+            pol_ce = 0.5 * (F.cross_entropy(pol_from, pf, reduction="none") + F.cross_entropy(pol_to, pt, reduction="none"))
         pol_loss = (pol_ce * pol_w).mean()
 
         # Report pure MSE of val_main for clean apples-to-apples tracking across generations!
@@ -928,7 +994,12 @@ def main():
                 outcome_surprise = torch.abs(search_wdl - wdl) * 0.8
                 vol_target = torch.clamp(vol / 100.0 + outcome_surprise, 0.15, 2.60)
                 voll = F.smooth_l1_loss(vol_pred, vol_target)
-                pl = 0.5 * (F.cross_entropy(pol_from, pf) + F.cross_entropy(pol_to, pt))
+                if isinstance(pol_from, tuple):
+                    u0, v0, u4, v4 = pol_from
+                    logits_4096 = (u0.unsqueeze(2) + v0.unsqueeze(1) + 0.25 * torch.einsum("brf,brt->bft", u4, v4)).reshape(-1, 4096)
+                    pl = 0.5 * F.cross_entropy(logits_4096, pf * 64 + pt)
+                else:
+                    pl = 0.5 * (F.cross_entropy(pol_from, pf) + F.cross_entropy(pol_to, pt))
                 v_val += vl.item()
                 v_vol += voll.item()
                 v_pol += pl.item()

@@ -47,27 +47,32 @@ pub const KING_BUCKET_16: [u64; 64] = [
 
 pub struct CrimsonNet {
     pub loaded: bool,
-    pub version: u32,            // 2 = v2, 4 = v4, 5 = v5, 6 = v6 (16-bucket & 512/768 FT)
-    pub ft_buckets: u64,         // 8 or 16
+    pub version: u32,            // 2 = v2, 4 = v4, 5 = v5, 6 = v6 (16B/32B), 7 = v7 (Tri-Bilinear), 8 = v8 (Rank-4 Joint Bilinear Policy!)
+    pub ft_buckets: u64,         // 8, 16, or 32
     pub ft_out: u64,             // 512 or 768
-    pub l2_dim: u64,             // 16 for v2/v4/v6, 32 for v5
-    pub ft_w: Vec<i16>,          // 6144 * 512 (QA=255)
-    pub ft_b: Vec<i16>,          // 512 (QA=255)
-    pub out_w: Vec<i16>,         // 8 * 768 (QB=64, |w|<=127 for overflow-free i16x16.madd!)
+    pub l2_dim: u64,             // 16 for v2/v4/v6/v7/v8, 32 for v5
+    pub has_pol_r4: bool,        // true for v8 (Rank-4 joint 4096-way bilinear policy!)
+    pub ft_w: Vec<i16>,          // ft_in * ft_out (QA=255)
+    pub ft_b: Vec<i16>,          // ft_out (QA=255)
+    pub out_w: Vec<i16>,         // 8 * l1_wide (QB=64, |w|<=127 for overflow-free i16x16.madd!)
     pub out_b: Vec<i32>,         // 8 (scaled by 255*64 = 16320)
     pub tension_val_w: Vec<i16>, // 8 * 96 (direct tactical tension value, scaled by 255 -> << 6)
-    pub l1_w: Vec<i8>,           // v4: 16*256 | v5: 32*512 (QW=64)
-    pub l1_b: Vec<i32>,          // v4: 16 | v5: 32 (scaled by 16320)
-    pub tension_l2_w: Vec<i16>,  // v4: 96*16 | v5: 96*32 (scaled by 255 -> << 6)
+    pub l1_w: Vec<i8>,           // l1_out * l1_in (QW=64)
+    pub l1_b: Vec<i32>,          // l1_out (scaled by 16320)
+    pub tension_l2_w: Vec<i16>,  // 96 * l1_out (scaled by 255 -> << 6)
     pub l2_w: Vec<i8>,           // v5 only: 32*32 (QW=64)
     pub l2_b: Vec<i32>,          // v5 only: 32 (scaled by 127*64 = 8128)
-    pub deep_val_w: Vec<i16>,    // v4: 8*16 | v5: 8*64 ([z1_sq(32), z2(32)], scaled by 256)
+    pub deep_val_w: Vec<i16>,    // 8 * l2_dim (or 8*64 for v5), scaled by 256
     pub vol_w: Vec<i16>,         // l2_dim (scaled by 256)
-    pub vol_b: i32,              // scaled by 32640 (v4) or 32512 (v5)
+    pub vol_b: i32,              // scaled by 32640 (or 32512 for v5)
     pub pol_from_w: Vec<i8>,     // l2_dim * 64 (scale 16)
     pub pol_from_b: Vec<i16>,    // 64 (scale 16)
     pub pol_to_w: Vec<i8>,       // l2_dim * 64 (scale 16)
     pub pol_to_b: Vec<i16>,      // 64 (scale 16)
+    pub pol_u_w: Vec<i8>,        // v8: 16 * 256 (4 ranks * 64 from squares, scale 16)
+    pub pol_u_b: Vec<i16>,       // v8: 256 (scale 16)
+    pub pol_v_w: Vec<i8>,        // v8: 16 * 256 (4 ranks * 64 to squares, scale 16)
+    pub pol_v_b: Vec<i16>,       // v8: 256 (scale 16)
 }
 
 pub fn CrimsonNet.empty() -> CrimsonNet {
@@ -77,6 +82,7 @@ pub fn CrimsonNet.empty() -> CrimsonNet {
         ft_buckets: NN_FT_BUCKETS,
         ft_out: NN_FT_OUT,
         l2_dim: NN_L2,
+        has_pol_r4: false,
         ft_w: Vec.new<i16>(),
         ft_b: Vec.new<i16>(),
         out_w: Vec.new<i16>(),
@@ -94,6 +100,10 @@ pub fn CrimsonNet.empty() -> CrimsonNet {
         pol_from_b: Vec.new<i16>(),
         pol_to_w: Vec.new<i8>(),
         pol_to_b: Vec.new<i16>(),
+        pol_u_w: Vec.new<i8>(),
+        pol_u_b: Vec.new<i16>(),
+        pol_v_w: Vec.new<i8>(),
+        pol_v_b: Vec.new<i16>(),
     }
 }
 
@@ -119,19 +129,20 @@ pub fn CrimsonNet.load(path: str) -> CrimsonNet needs { std.sys.Fs } {
     if d.len() < 32u64 {
         return CrimsonNet.empty()
     }
-    // Accept magic "CRMN0002", "CRMN0004", "CRMN0005", "CRMN0006" (16B x 512/768), or "CRMN0007" (Tri-Bilinear 16B x 768!)
+    // Accept magic "CRMN0002", "CRMN0004", "CRMN0005", "CRMN0006", "CRMN0007", or "CRMN0008" (Rank-4 Joint Bilinear Policy!)
     if d[0] != 67u8 || d[1] != 82u8 || d[2] != 77u8 || d[3] != 78u8
         || d[4] != 48u8 || d[5] != 48u8 || d[6] != 48u8
-        || (d[7] != 50u8 && d[7] != 52u8 && d[7] != 53u8 && d[7] != 54u8 && d[7] != 55u8) {
+        || (d[7] != 50u8 && d[7] != 52u8 && d[7] != 53u8 && d[7] != 54u8 && d[7] != 55u8 && d[7] != 56u8) {
         return CrimsonNet.empty()
     }
-    let version: u32 = if d[7] == 55u8 { 7u32 } else if d[7] == 54u8 { 6u32 } else if d[7] == 53u8 { 5u32 } else if d[7] == 52u8 { 4u32 } else { 2u32 }
+    let version: u32 = if d[7] == 56u8 { 8u32 } else if d[7] == 55u8 { 7u32 } else if d[7] == 54u8 { 6u32 } else if d[7] == 53u8 { 5u32 } else if d[7] == 52u8 { 4u32 } else { 2u32 }
+    let is_v8 = version == 8u32
     let is_v7 = version == 7u32
     let is_v6 = version == 6u32
     let is_v5 = version == 5u32
     let is_v4 = version == 4u32
-    let ft_buckets: u64 = if is_v6 || is_v7 { read_i32_le(d, 12u64).to_u64() } else { NN_FT_BUCKETS }
-    let ft_out: u64 = if is_v6 || is_v7 { read_i32_le(d, 16u64).to_u64() } else { NN_FT_OUT }
+    let ft_buckets: u64 = if is_v6 || is_v7 || is_v8 { read_i32_le(d, 12u64).to_u64() } else { NN_FT_BUCKETS }
+    let ft_out: u64 = if is_v6 || is_v7 || is_v8 { read_i32_le(d, 16u64).to_u64() } else { NN_FT_OUT }
     if (ft_buckets != 8u64 && ft_buckets != 16u64 && ft_buckets != 32u64) || (ft_out != 512u64 && ft_out != 768u64) {
         return CrimsonNet.empty()
     }
@@ -141,8 +152,9 @@ pub fn CrimsonNet.load(path: str) -> CrimsonNet needs { std.sys.Fs } {
     let l1_in = if is_v5 { NN_V5_L1_IN } else if is_v7 { 256u64 } else { half }
     let l1_out = if is_v5 { NN_V5_L1 } else { NN_L2 }
     let l2_dim = if is_v5 { NN_V5_L2 } else { NN_L2 }
-    let deep_w_cnt = if is_v5 { NN_OUT_BUCKETS * (NN_V5_L1 + NN_V5_L2) } else if is_v4 || is_v6 || is_v7 { NN_OUT_BUCKETS * NN_L2 } else { 0u64 }
+    let deep_w_cnt = if is_v5 { NN_OUT_BUCKETS * (NN_V5_L1 + NN_V5_L2) } else if is_v4 || is_v6 || is_v7 || is_v8 { NN_OUT_BUCKETS * NN_L2 } else { 0u64 }
     let l2_bytes = if is_v5 { NN_V5_L2 * NN_V5_L1 + NN_V5_L2 * 4u64 } else { 0u64 }
+    let pol_r4_bytes = if is_v8 { 2u64 * (l2_dim * 256u64 + 256u64 * 2u64) } else { 0u64 }
 
     let expected: u64 = 32u64
         + ft_in * ft_out * 2u64
@@ -158,6 +170,7 @@ pub fn CrimsonNet.load(path: str) -> CrimsonNet needs { std.sys.Fs } {
         + l2_dim * 2u64 + 4u64
         + l2_dim * 64u64 + 64u64 * 2u64
         + l2_dim * 64u64 + 64u64 * 2u64
+        + pol_r4_bytes
 
     if d.len() < expected {
         return CrimsonNet.empty()
@@ -228,7 +241,7 @@ pub fn CrimsonNet.load(path: str) -> CrimsonNet needs { std.sys.Fs } {
 
     let dv_alloc = if is_v5 { NN_OUT_BUCKETS * (NN_V5_L1 + NN_V5_L2) } else { NN_OUT_BUCKETS * NN_L2 }
     let deep_val_w = Vec.with_capacity<i16>(dv_alloc)
-    if is_v4 || is_v5 || is_v6 || is_v7 {
+    if is_v4 || is_v5 || is_v6 || is_v7 || is_v8 {
         for _ in 0..dv_alloc {
             deep_val_w.push(read_i16_le(d, pos))
             pos += 2u64
@@ -269,12 +282,36 @@ pub fn CrimsonNet.load(path: str) -> CrimsonNet needs { std.sys.Fs } {
         pos += 2u64
     }
 
+    let pol_u_w = Vec.with_capacity<i8>(if is_v8 { l2_dim * 256u64 } else { 0u64 })
+    let pol_u_b = Vec.with_capacity<i16>(if is_v8 { 256u64 } else { 0u64 })
+    let pol_v_w = Vec.with_capacity<i8>(if is_v8 { l2_dim * 256u64 } else { 0u64 })
+    let pol_v_b = Vec.with_capacity<i16>(if is_v8 { 256u64 } else { 0u64 })
+    if is_v8 {
+        for _ in 0..(l2_dim * 256u64) {
+            pol_u_w.push(d[pos].to_i8())
+            pos += 1u64
+        }
+        for _ in 0..256u64 {
+            pol_u_b.push(read_i16_le(d, pos))
+            pos += 2u64
+        }
+        for _ in 0..(l2_dim * 256u64) {
+            pol_v_w.push(d[pos].to_i8())
+            pos += 1u64
+        }
+        for _ in 0..256u64 {
+            pol_v_b.push(read_i16_le(d, pos))
+            pos += 2u64
+        }
+    }
+
     CrimsonNet {
         loaded: true,
         version,
         ft_buckets,
         ft_out,
         l2_dim,
+        has_pol_r4: is_v8,
         ft_w,
         ft_b,
         out_w,
@@ -292,6 +329,10 @@ pub fn CrimsonNet.load(path: str) -> CrimsonNet needs { std.sys.Fs } {
         pol_from_b,
         pol_to_w,
         pol_to_b,
+        pol_u_w,
+        pol_u_b,
+        pol_v_w,
+        pol_v_b,
     }
 }
 
@@ -1413,6 +1454,8 @@ pub fn nnue_compute_policy(
     z2_norm: [f32],
     mut out_from: [i16],
     mut out_to: [i16],
+    mut out_u: [i16],
+    mut out_v: [i16],
 ) {
     let pfb = net.pol_from_b.view_of()
     let ptb = net.pol_to_b.view_of()
@@ -1442,6 +1485,32 @@ pub fn nnue_compute_policy(
         out_from[sq] = (uf[sq] >> 7i32).to_i16()
         out_to[sq] = (vt[sq] >> 7i32).to_i16()
     }
+
+    if net.has_pol_r4 {
+        let pub_b = net.pol_u_b.view_of()
+        let pvb_b = net.pol_v_b.view_of()
+        let puw = net.pol_u_w.view_of()
+        let pvw = net.pol_v_w.view_of()
+        let u4: [i32; 256] = [0i32; 256]
+        let v4: [i32; 256] = [0i32; 256]
+        for k in 0..256u64 {
+            u4[k] = pub_b[k].to_i32() << 7i32
+            v4[k] = pvb_b[k].to_i32() << 7i32
+        }
+        for j in 0..dim {
+            let a = (z2_norm[j] * scale_f).to_i32()
+            if a <= 0i32 { continue }
+            let row = j * 256u64
+            for k in 0..256u64 {
+                u4[k] += a * puw[row + k].to_i32()
+                v4[k] += a * pvw[row + k].to_i32()
+            }
+        }
+        for k in 0..256u64 {
+            out_u[k] = (u4[k] >> 7i32).to_i16()
+            out_v[k] = (v4[k] >> 7i32).to_i16()
+        }
+    }
 }
 
 test "incremental accumulator matches full refresh bit-for-bit" {
@@ -1459,6 +1528,7 @@ test "incremental accumulator matches full refresh bit-for-bit" {
         ft_buckets: NN_FT_BUCKETS,
         ft_out: NN_FT_OUT,
         l2_dim: NN_L2,
+        has_pol_r4: false,
         ft_w,
         ft_b,
         out_w: Vec.filled<i16>(NN_OUT_BUCKETS * NN_L1_IN, 0i16),
@@ -1476,6 +1546,10 @@ test "incremental accumulator matches full refresh bit-for-bit" {
         pol_from_b: Vec.filled<i16>(64u64, 0i16),
         pol_to_w: Vec.filled<i8>(NN_L2 * 64u64, 0i8),
         pol_to_b: Vec.filled<i16>(64u64, 0i16),
+        pol_u_w: Vec.new<i8>(),
+        pol_u_b: Vec.new<i16>(),
+        pol_v_w: Vec.new<i8>(),
+        pol_v_b: Vec.new<i16>(),
     }
 
     let b = Board.from_fen("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1", z)
