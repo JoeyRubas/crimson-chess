@@ -398,18 +398,21 @@ class CrimsonNetV6(nn.Module):
       - Keeps ultra-fast L2 = 16 hardware i8x32.sdot main-search deep residual head (zero NPS cliff!)
       - Full 5-insight architecture: Tension, Volatility, Perspective-Split Online Adapt, Policy, Cross-Bilinear!
     """
-    def __init__(self, ft_buckets=16, ft_out=512, pol_r4=False):
+    def __init__(self, ft_buckets=16, ft_out=512, pol_r4=False, trigate_v9=False):
         super().__init__()
         assert ft_buckets in (8, 16, 32)
         assert ft_out in (512, 768)
+        if trigate_v9:
+            assert ft_out == 512, "CRMN0009 Tri-Gate currently expects ft_out=512"
         self.ft_buckets = ft_buckets
         self.ft_in = ft_buckets * FT_SHARED
         self.ft_out = ft_out
         self.half = ft_out // 2
-        self.l1_in = self.half * 3
-        self.l1_deep = self.half
+        self.trigate_v9 = trigate_v9
+        self.l1_in = (self.half * 4) if trigate_v9 else (self.half * 3)
+        self.l1_deep = (self.half * 2) if trigate_v9 else self.half
         self.use_zone = (ft_buckets == 32)
-        self.pol_r4 = pol_r4
+        self.pol_r4 = pol_r4 or trigate_v9
 
         self.ft_shared = nn.EmbeddingBag(FT_SHARED + 1, ft_out, mode="sum", padding_idx=FT_SHARED)
         self.ft_zone = nn.EmbeddingBag(8 * FT_SHARED + 1, ft_out, mode="sum", padding_idx=8 * FT_SHARED) if self.use_zone else None
@@ -482,14 +485,23 @@ class CrimsonNetV6(nn.Module):
         h = self.half
         s_stm = c_stm[:, :h] * c_stm[:, :h]
         s_ntm = c_ntm[:, :h] * c_ntm[:, :h]
-        x_cross = c_stm[:, h:] * c_ntm[:, h:]
-        act1 = torch.cat([s_stm, s_ntm, x_cross], dim=1)
+        if self.trigate_v9:
+            q = h // 2
+            p_stm = c_stm[:, h : h + q] * c_stm[:, h + q :]
+            p_ntm = c_ntm[:, h : h + q] * c_ntm[:, h + q :]
+            x_cross = c_stm[:, h:] * c_ntm[:, h:]
+            act1 = torch.cat([s_stm, s_ntm, p_stm, p_ntm, x_cross], dim=1)
+            l2_in = torch.cat([c_stm[:, :h], c_ntm[:, :h]], dim=1)
+        else:
+            x_cross = c_stm[:, h:] * c_ntm[:, h:]
+            act1 = torch.cat([s_stm, s_ntm, x_cross], dim=1)
+            l2_in = c_stm[:, :h]
 
         eff_out_w = self.out_shared.unsqueeze(0) + self.out_delta
         eff_tv_w = self.ten_val_shared.unsqueeze(0) + self.ten_val_delta
         val_raw = (act1 * eff_out_w[bucket]).sum(dim=1) + self.out_b[bucket] + (tension * eff_tv_w[bucket]).sum(dim=1)
 
-        z2_pre = F.linear(c_stm[:, :h], self.l1_w, self.l1_b) + (tension @ self.tension_l2_w)
+        z2_pre = F.linear(l2_in, self.l1_w, self.l1_b) + (tension @ self.tension_l2_w)
         z2 = torch.clamp(z2_pre, 0.0, 1.0)
 
         eff_deep_w = self.deep_val_shared.unsqueeze(0) + self.deep_val_delta
@@ -557,8 +569,12 @@ class CrimsonNetV6(nn.Module):
         dv_folded = self.deep_val_shared.unsqueeze(0) + self.deep_val_delta
 
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-        magic = b"CRMN0008" if self.pol_r4 else b"CRMN0006"
-        ver = 8 if self.pol_r4 else 6
+        if self.trigate_v9:
+            magic, ver = b"CRMN0009", 9
+        elif self.pol_r4:
+            magic, ver = b"CRMN0008", 8
+        else:
+            magic, ver = b"CRMN0006", 6
         header = struct.pack(
             "<8s6I", magic, ver, self.ft_buckets, self.ft_out, L2, TENSION_IN, OUT_BUCKETS,
         )
@@ -585,7 +601,7 @@ class CrimsonNetV6(nn.Module):
                 f.write(q_i8(self.pol_v_w, 16.0).tobytes())
                 f.write(q_i16(self.pol_v_b, 16.0).tobytes())
         sz = os.path.getsize(path)
-        tag = f"CRMN0008 R4-BilinPol" if self.pol_r4 else "CRMN0006"
+        tag = "CRMN0009 TriGate+DualL2+R4Pol" if self.trigate_v9 else ("CRMN0008 R4-BilinPol" if self.pol_r4 else "CRMN0006")
         print(f"Exported {path} ({tag} {self.ft_buckets}B x {self.ft_out}FT, {sz:,} bytes)")
 
 
@@ -766,7 +782,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", nargs="+", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--arch", choices=["v4", "v5", "v6", "v7", "v8"], default="v8")
+    ap.add_argument("--arch", choices=["v4", "v5", "v6", "v7", "v8", "v9"], default="v9")
     ap.add_argument("--ft-buckets", type=int, choices=[8, 16, 32], default=16)
     ap.add_argument("--ft-out", type=int, choices=[512, 768], default=512)
     ap.add_argument("--phase-wdl", action="store_true", help="Use phase-adaptive WDL blend (higher game outcome weight in endgame)")
@@ -862,7 +878,7 @@ def main():
     pt_np = np.empty((B,), dtype=np.int64)
     qt_np = np.empty((B,), dtype=np.float32)
 
-    ft_buckets_eff = args.ft_buckets if args.arch in ("v6", "v7", "v8") else 8
+    ft_buckets_eff = args.ft_buckets if args.arch in ("v6", "v7", "v8", "v9") else 8
     def decode_to_device(idx_slice):
         b = len(idx_slice)
         idx_c = np.ascontiguousarray(idx_slice, dtype=np.int64)
@@ -893,7 +909,9 @@ def main():
             torch.from_numpy(qt_np[:b]).to(device),
         )
 
-    if args.arch == "v8":
+    if args.arch == "v9":
+        model = CrimsonNetV6(ft_buckets=args.ft_buckets, ft_out=args.ft_out, pol_r4=True, trigate_v9=True).to(device)
+    elif args.arch == "v8":
         model = CrimsonNetV6(ft_buckets=args.ft_buckets, ft_out=args.ft_out, pol_r4=True).to(device)
     elif args.arch == "v7":
         model = CrimsonNetV7(ft_buckets=args.ft_buckets).to(device)

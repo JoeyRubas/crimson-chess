@@ -432,6 +432,86 @@ pub fn see_ge(b: Board, m: u32, threshold: i32, att: AttackTables) -> bool {
     stm != b.side
 }
 
+// Fast airtight legality check for a single TT move (non-castle, non-EP) so alphabeta can
+// try ttp.best_move BEFORE running full gen_legal_moves (~75-85% TT beta-cutoff skip!).
+@overflow(wrap)
+pub fn is_legal_tt_move(b: Board, m: u32, att: AttackTables) -> bool {
+    if m == MOVE_NONE { return false }
+    let flag = move_flag(m)
+    if flag == MF_CASTLE_K || flag == MF_CASTLE_Q || flag == MF_EP {
+        return false
+    }
+    let from = move_from(m)
+    let to = move_to(m)
+    let us = b.side
+    let pc = b.mailbox[from]
+    if pc == NO_PIECE || piece_color(pc) != us { return false }
+    let cap = b.mailbox[to]
+    let is_cap_flag = move_is_capture(m)
+    if is_cap_flag {
+        if cap == NO_PIECE || piece_color(cap) == us || piece_type(cap) == PT_KING { return false }
+    } else {
+        if cap != NO_PIECE { return false }
+    }
+
+    let pt = piece_type(pc)
+    let all_occ = b.occ[2]
+    let to_bit = 1u64 << to
+    let is_promo = move_is_promo(m)
+
+    if pt == PT_PAWN {
+        let on_promo_rank = (to >= 56u64) || (to < 8u64)
+        if is_promo != on_promo_rank { return false }
+        if flag == MF_DOUBLE_PUSH {
+            if us == WHITE {
+                if from < 8u64 || from >= 16u64 || to != from + 16u64 { return false }
+                if (all_occ & (1u64 << (from + 8u64))) != 0u64 { return false }
+            } else {
+                if from < 48u64 || from >= 56u64 || to + 16u64 != from { return false }
+                if (all_occ & (1u64 << (from - 8u64))) != 0u64 { return false }
+            }
+        } else if is_cap_flag {
+            if (att.pawn_attacks(us, from) & to_bit) == 0u64 { return false }
+        } else {
+            if us == WHITE {
+                if to != from + 8u64 { return false }
+            } else {
+                if to + 8u64 != from { return false }
+            }
+        }
+    } else {
+        if is_promo || flag == MF_DOUBLE_PUSH { return false }
+        if pt == PT_KNIGHT {
+            if (att.knight[from] & to_bit) == 0u64 { return false }
+        } else if pt == PT_BISHOP {
+            if (att.bishop_attacks(from, all_occ) & to_bit) == 0u64 { return false }
+        } else if pt == PT_ROOK {
+            if (att.rook_attacks(from, all_occ) & to_bit) == 0u64 { return false }
+        } else if pt == PT_QUEEN {
+            if ((att.bishop_attacks(from, all_occ) | att.rook_attacks(from, all_occ)) & to_bit) == 0u64 { return false }
+        } else {
+            if (att.king[from] & to_bit) == 0u64 { return false }
+        }
+    }
+
+    let them = us ^ 1u8
+    if pt == PT_KING {
+        return !b.is_sq_attacked_occ(them, to, all_occ ^ (1u64 << from), att)
+    }
+
+    let ksq = b.king_sq[us.to_u64()].to_u64()
+    let occ_after = (all_occ ^ (1u64 << from)) | to_bit
+    let alive_them = ~to_bit
+    let tbase = them.to_u64() * 6u64
+    if (att.pawn_attacks(us, ksq) & b.pieces[tbase + PT_PAWN.to_u64()] & alive_them) != 0u64 { return false }
+    if (att.knight[ksq] & b.pieces[tbase + PT_KNIGHT.to_u64()] & alive_them) != 0u64 { return false }
+    let bq = (b.pieces[tbase + PT_BISHOP.to_u64()] | b.pieces[tbase + PT_QUEEN.to_u64()]) & alive_them
+    if bq != 0u64 && (att.bishop_attacks(ksq, occ_after) & bq) != 0u64 { return false }
+    let rq = (b.pieces[tbase + PT_ROOK.to_u64()] | b.pieces[tbase + PT_QUEEN.to_u64()]) & alive_them
+    if rq != 0u64 && (att.rook_attacks(ksq, occ_after) & rq) != 0u64 { return false }
+    true
+}
+
 // Perft for move-generation verification and speed benchmarking
 pub fn perft(mut b: Board, depth: u64, att: AttackTables, z: Zobrist) -> u64 {
     let ml = MoveList.new()
