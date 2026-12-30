@@ -234,10 +234,10 @@ pub fn run_uci(default_net_path: str, att: AttackTables, z: Zobrist) needs { std
                 let my_inc = if board.side == WHITE { winc } else { binc }
                 let overhead: u64 = 25u64
                 let avail = if my_time > overhead { my_time - overhead } else { 1u64 }
-                let mtg = if movestogo > 0u64 { movestogo + 1u64 } else { 28u64 }
+                let mtg = if movestogo > 0u64 { movestogo + 1u64 } else { 22u64 }
                 let base = avail / mtg + (my_inc * 3u64) / 4u64
                 soft_ms = std.num.min<u64>(base, avail / 3u64 + 1u64)
-                hard_ms = std.num.min<u64>((base * 3u64), (avail * 4u64) / 5u64 + 1u64)
+                hard_ms = std.num.min<u64>((base * 7u64) / 2u64, (avail * 4u64) / 5u64 + 1u64)
                 if soft_ms < 5u64 { soft_ms = 5u64 }
                 if hard_ms < soft_ms { hard_ms = soft_ms }
             }

@@ -525,7 +525,7 @@ fn score_moves_range(
             let from = move_from(m)
             let to = move_to(m)
             let pc = b.mailbox[from]
-            let s = get_quiet_history(w, side, pc, m, ply) + (if use_pol { (pl_cache[i] - pmean) * 8i32 } else { 0i32 })
+            let s = get_quiet_history(w, side, pc, m, ply) + (if use_pol { (pl_cache[i] - pmean) * 14i32 } else { 0i32 })
             if piece_type(pc) != PT_PAWN && piece_type(pc) != PT_KING {
                 let from_att = (opp_p_att & (1u64 << from)) != 0u64
                 let to_att = (opp_p_att & (1u64 << to)) != 0u64
@@ -1088,10 +1088,11 @@ fn alphabeta(
                     if tt_cap { red += 1i32 }
                     let h = get_quiet_history(w, mover_side, pc, m, ply)
                     red -= h / 6000i32
-                    // Insight #4: Legal-quiet-centered Policy-Prior LMR bonus for high-confidence quiet moves
+                    // Insight #4: Legal-quiet-centered Policy-Prior LMR modulation (boost top moves, prune bottom tail!)
                     if w.flags.use_policy_head && w.policy_valid[ply] {
                         let pl_rel = get_policy_logit(w, mover_side, mover_ksq, m, ply) - w.policy_mean[ply]
                         if pl_rel > 40i32 { red -= 1i32 }
+                        else if !is_pv && pl_rel < -45i32 && h < 0i32 && !gives_chk { red += 1i32 }
                     }
                 } else {
                     // Bad capture: moderate reduction modulated by capture history
@@ -1371,14 +1372,14 @@ pub fn search_position(
             let bm_frac = if w.nodes > 0u64 { (bm_nodes * 100u64) / w.nodes } else { 50u64 }
             let scale: u64 = 100u64
             if depth >= 6i32 {
-                if bm_frac >= 80u64 && stable_iters >= 3u64 { scale = 65u64 }
-                else if bm_frac >= 65u64 && stable_iters >= 2u64 { scale = 85u64 }
-                else if bm_frac <= 35u64 { scale = 135u64 }
-                if score_drop >= 60i32 { scale = (scale * 160u64) / 100u64 }
-                else if score_drop >= 25i32 { scale = (scale * 130u64) / 100u64 }
+                if bm_frac >= 85u64 && stable_iters >= 4u64 { scale = 50u64 }
+                else if bm_frac >= 72u64 && stable_iters >= 2u64 { scale = 75u64 }
+                else if bm_frac <= 40u64 { scale = 140u64 }
+                if score_drop >= 50i32 { scale = (scale * 165u64) / 100u64 }
+                else if score_drop >= 20i32 { scale = (scale * 130u64) / 100u64 }
                 if w.flags.use_volatility {
-                    if root_ev.volatility > 120i32 { scale = (scale * 120u64) / 100u64 }
-                    else if root_ev.volatility < 25i32 { scale = (scale * 85u64) / 100u64 }
+                    if root_ev.volatility > 110i32 { scale = (scale * 125u64) / 100u64 }
+                    else if root_ev.volatility < 25i32 { scale = (scale * 80u64) / 100u64 }
                 }
             }
             let eff_soft = (limits.soft_ms * scale) / 100u64
