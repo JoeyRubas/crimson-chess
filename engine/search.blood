@@ -98,7 +98,7 @@ pub struct SearchWorker {
     // Move ordering heuristics
     pub killers: [u32; 256],
     pub countermoves: Vec<u32>,       // 4096
-    pub history: Vec<i32>,            // 8192
+    pub history: Vec<i16>,            // 2 * 4096 * 4 = 32768 (64KB Threat-Indexed Main History!)
     pub cap_history: Vec<i32>,        // 4608
     pub cont_history: Vec<i16>,       // 589824
 
@@ -162,7 +162,7 @@ pub fn SearchWorker.new(thread_id: u64, flags: InsightFlags) -> SearchWorker {
         excluded: [MOVE_NONE; 128],
         killers: [MOVE_NONE; 256],
         countermoves: Vec.filled<u32>(4096u64, MOVE_NONE),
-        history: Vec.filled<i32>(8192u64, 0i32),
+        history: Vec.filled<i16>(32768u64, 0i16),
         cap_history: Vec.filled<i32>(4608u64, 0i32),
         cont_history: Vec.filled<i16>(589824u64, 0i16),
         pawn_corr: Vec.filled<i32>(32768u64, 0i32),
@@ -187,7 +187,7 @@ pub fn SearchWorker.clear_heuristics(mut w: SearchWorker) {
     w.acc.clear_finny()
     for i in 0..256u64 { w.killers[i] = MOVE_NONE }
     for i in 0..4096u64 { w.countermoves[i] = MOVE_NONE }
-    for i in 0..8192u64 { w.history[i] = 0i32 }
+    for i in 0..32768u64 { w.history[i] = 0i16 }
     for i in 0..4608u64 { w.cap_history[i] = 0i32 }
     for i in 0..589824u64 { w.cont_history[i] = 0i16 }
     for i in 0..32768u64 { w.pawn_corr[i] = 0i32 }
@@ -288,11 +288,13 @@ fn hist_gravity(old: i32, bonus: i32, max_val: i32) -> i32 {
 
 @inline(always)
 @overflow(wrap)
-fn update_quiet_history(mut w: SearchWorker, side: u8, pc: u8, m: u32, ply: u64, bonus: i32) {
+fn update_quiet_history(mut w: SearchWorker, side: u8, opp_p_att: u64, pc: u8, m: u32, ply: u64, bonus: i32) {
     let from = move_from(m)
     let to = move_to(m)
-    let idx = side.to_u64() * 4096u64 + from * 64u64 + to
-    w.history[idx] = hist_gravity(w.history[idx], bonus, 16384i32)
+    let th = (if (opp_p_att & (1u64 << from)) != 0u64 { 2u64 } else { 0u64 })
+        | (if (opp_p_att & (1u64 << to)) != 0u64 { 1u64 } else { 0u64 })
+    let idx = (side.to_u64() * 4096u64 + from * 64u64 + to) * 4u64 + th
+    w.history[idx] = hist_gravity(w.history[idx].to_i32(), bonus, 16384i32).to_i16()
 
     let cur_pt_sq = pc.to_u64() * 64u64 + to
     if ply >= 1u64 {
@@ -338,10 +340,12 @@ fn get_policy_logit(w: SearchWorker, side: u8, ksq: u8, m: u32, ply: u64) -> i32
 
 @inline(always)
 @overflow(wrap)
-fn get_quiet_history(w: SearchWorker, side: u8, pc: u8, m: u32, ply: u64) -> i32 {
+fn get_quiet_history(w: SearchWorker, side: u8, opp_p_att: u64, pc: u8, m: u32, ply: u64) -> i32 {
     let from = move_from(m)
     let to = move_to(m)
-    let s = w.history[side.to_u64() * 4096u64 + from * 64u64 + to]
+    let th = (if (opp_p_att & (1u64 << from)) != 0u64 { 2u64 } else { 0u64 })
+        | (if (opp_p_att & (1u64 << to)) != 0u64 { 1u64 } else { 0u64 })
+    let s = w.history[(side.to_u64() * 4096u64 + from * 64u64 + to) * 4u64 + th].to_i32()
     let cur_pt_sq = pc.to_u64() * 64u64 + to
     if ply >= 1u64 {
         let prev_pc = w.piece_stack[ply - 1u64]
@@ -372,14 +376,14 @@ fn get_quiet_history(w: SearchWorker, side: u8, pc: u8, m: u32, ply: u64) -> i32
 
 @inline(always)
 @overflow(wrap)
-fn get_quiet_score(w: SearchWorker, side: u8, ksq: u8, pc: u8, m: u32, ply: u64) -> i32 {
+fn get_quiet_score(w: SearchWorker, side: u8, opp_p_att: u64, ksq: u8, pc: u8, m: u32, ply: u64) -> i32 {
     // Insight #4: Legal-quiet-centered Factorized Neural Policy Prior boosts quiet move ordering
     let pl_rel = if w.flags.use_policy_head && w.policy_valid[ply] {
         get_policy_logit(w, side, ksq, m, ply) - w.policy_mean[ply]
     } else {
         0i32
     }
-    get_quiet_history(w, side, pc, m, ply) + pl_rel * 8i32
+    get_quiet_history(w, side, opp_p_att, pc, m, ply) + pl_rel * 8i32
 }
 
 @inline(always)
@@ -439,18 +443,12 @@ fn update_correction(mut w: SearchWorker, b: Board, ply: u64, diff: i32, depth: 
 fn score_moves(
     mut w: SearchWorker,
     b: Board,
+    opp_p_att: u64,
     tt_move: u32,
     ply: u64,
     att: AttackTables,
 ) {
     let side = b.side
-    let opp = side ^ 1u8
-    let opp_p = b.pieces[opp.to_u64() * 6u64 + PT_PAWN.to_u64()]
-    let opp_p_att: u64 = if opp == WHITE {
-        ((opp_p & 0xfefefefefefefefeu64) << 7u64) | ((opp_p & 0x7f7f7f7f7f7f7f7fu64) << 9u64)
-    } else {
-        ((opp_p & 0xfefefefefefefefeu64) >> 9u64) | ((opp_p & 0x7f7f7f7f7f7f7f7fu64) >> 7u64)
-    }
     let k1 = w.killers[ply * 2u64]
     let k2 = w.killers[ply * 2u64 + 1u64]
     let cm = if ply >= 1u64 && w.move_stack[ply - 1u64] != MOVE_NONE {
@@ -510,7 +508,7 @@ fn score_moves(
             let from = move_from(m)
             let to = move_to(m)
             let pc = b.mailbox[from]
-            let s = get_quiet_score(w, side, b.king_sq[side.to_u64()], pc, m, ply)
+            let s = get_quiet_score(w, side, opp_p_att, b.king_sq[side.to_u64()], pc, m, ply)
             if piece_type(pc) != PT_PAWN && piece_type(pc) != PT_KING {
                 let from_att = (opp_p_att & (1u64 << from)) != 0u64
                 let to_att = (opp_p_att & (1u64 << to)) != 0u64
@@ -587,7 +585,8 @@ fn qsearch(
         raw_eval = if ttp.hit && ttp.static_eval != SCORE_NONE {
             ttp.static_eval
         } else {
-            eval_pos(mut w, b, ply, att, net, false).score
+            let hm_scale = 200i32 - b.halfmove.to_i32()
+            (eval_pos(mut w, b, ply, att, net, false).score * hm_scale) / 200i32
         }
         stand_pat = std.num.clamp<i32>(raw_eval + correction_bonus(w, b, ply), -SCORE_MATE_IN_MAX + 1i32, SCORE_MATE_IN_MAX - 1i32)
         if stand_pat >= beta {
@@ -833,6 +832,12 @@ fn alphabeta(
                 let pc_n = w.move_lists[ply].len
                 for pi in 0..pc_n {
                     let pm = w.move_lists[ply].moves[pi]
+                    let to = move_to(pm)
+                    let vpt = if move_flag(pm) == MF_EP { PT_PAWN } else if b.mailbox[to] != NO_PIECE { piece_type(b.mailbox[to]) } else { PT_PAWN }
+                    w.move_lists[ply].scores[pi] = see_val(vpt) * 16i32 - see_val(piece_type(b.mailbox[move_from(pm)]))
+                }
+                for pi in 0..pc_n {
+                    let pm = pick_next_move(mut w.move_lists[ply], pi)
                     if !see_ge(b, pm, pc_beta - static_eval, att) { continue }
                     if net.loaded { acc_record_move(mut w.acc, ply, b, pm, net.ft_buckets) }
                     let p_undo = b.do_move(pm, z)
@@ -881,7 +886,23 @@ fn alphabeta(
         return 0i32
     }
 
-    score_moves(mut w, b, ttp.best_move, ply, att)
+    let opp_side = b.side ^ 1u8
+    let opp_p = b.pieces[opp_side.to_u64() * 6u64 + PT_PAWN.to_u64()]
+    let opp_p_att: u64 = if opp_side == WHITE {
+        ((opp_p & 0xfefefefefefefefeu64) << 7u64) | ((opp_p & 0x7f7f7f7f7f7f7f7fu64) << 9u64)
+    } else {
+        ((opp_p & 0xfefefefefefefefeu64) >> 9u64) | ((opp_p & 0x7f7f7f7f7f7f7f7fu64) >> 7u64)
+    }
+    let k1 = w.killers[ply * 2u64]
+    let k2 = w.killers[ply * 2u64 + 1u64]
+    let cm = if ply >= 1u64 && w.move_stack[ply - 1u64] != MOVE_NONE {
+        let pm = w.move_stack[ply - 1u64]
+        w.countermoves[move_from(pm) * 64u64 + move_to(pm)]
+    } else {
+        MOVE_NONE
+    }
+
+    score_moves(mut w, b, opp_p_att, ttp.best_move, ply, att)
 
     let best_score: i32 = -SCORE_INF
     let best_move: u32 = MOVE_NONE
@@ -920,7 +941,7 @@ fn alphabeta(
                 }
                 // Pure history pruning for terrible quiet moves at shallow depth
                 if !in_chk && depth <= 4i32 && moves_played >= 3i32 {
-                    let qh = get_quiet_history(w, b.side, pc, m, ply)
+                    let qh = get_quiet_history(w, b.side, opp_p_att, pc, m, ply)
                     if qh < -2500i32 * depth {
                         continue
                     }
@@ -936,7 +957,7 @@ fn alphabeta(
 
         // Singular Extensions + 7th-rank pawn push extension
         let extension: i32 = 0i32
-        if !is_root && depth >= 8i32 && m == ttp.best_move && excl == MOVE_NONE
+        if !is_root && depth >= 7i32 && m == ttp.best_move && excl == MOVE_NONE
             && ttp.hit && ttp.depth >= depth - 3i32 && ttp.bound != TT_UPPER
             && ttp.score > -SCORE_MATE_IN_MAX && ttp.score < SCORE_MATE_IN_MAX {
             let s_beta = std.num.max<i32>(ttp.score - depth * 2i32, -SCORE_MATE_IN_MAX)
@@ -992,7 +1013,8 @@ fn alphabeta(
                 if gives_chk { red -= 1i32 }
                 if is_quiet {
                     if tt_cap { red += 1i32 }
-                    let h = get_quiet_history(w, mover_side, pc, m, ply)
+                    if m == k1 || m == k2 || m == cm { red -= 1i32 }
+                    let h = get_quiet_history(w, mover_side, opp_p_att, pc, m, ply)
                     red -= h / 6000i32
                     // Insight #4: Legal-quiet-centered Policy-Prior LMR bonus for high-confidence quiet moves
                     if w.flags.use_policy_head && w.policy_valid[ply] {
@@ -1056,9 +1078,9 @@ fn alphabeta(
                             let pm = w.move_stack[ply - 1u64]
                             w.countermoves[move_from(pm) * 64u64 + move_to(pm)] = m
                         }
-                        update_quiet_history(mut w, b.side, pc, m, ply, bonus)
+                        update_quiet_history(mut w, b.side, opp_p_att, pc, m, ply, bonus)
                         for q in 0..quiets_cnt {
-                            update_quiet_history(mut w, b.side, quiets_pcs[q], quiets_tried[q], ply, -bonus)
+                            update_quiet_history(mut w, b.side, opp_p_att, quiets_pcs[q], quiets_tried[q], ply, -bonus)
                         }
                     } else {
                         let cidx = (pc.to_u64() * 64u64 + move_to(m)) * 6u64 + victim_pt.to_u64()
@@ -1171,6 +1193,9 @@ pub fn search_position(
     let max_d = std.num.min<i32>(limits.max_depth, 100i32)
 
     for depth in 1..(max_d + 1i32) {
+        if w.thread_id > 0u64 && depth > 1i32 && depth < max_d && ((depth.to_u64() + w.thread_id) % 2u64) == 0u64 {
+            continue
+        }
         w.seldepth = 0i32
 
         let delta: i32 = if w.flags.use_volatility {
