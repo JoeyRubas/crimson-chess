@@ -1004,9 +1004,9 @@ fn alphabeta(
                     let ch = w.cap_history[(pc.to_u64() * 64u64 + move_to(m)) * 6u64 + victim_pt.to_u64()]
                     red = red / 2i32 - ch / 6000i32
                 }
-                // Insight #2: Volatility-modulated LMR
+                // Insight #2: Volatility-modulated LMR (only reduce extra on truly dead-calm sigma < 25 cp!)
                 if w.flags.use_volatility {
-                    if vol < 40i32 { red += 1i32 }
+                    if vol < 25i32 { red += 1i32 }
                     else if vol > 130i32 { red -= 1i32 }
                 }
                 red = std.num.clamp<i32>(red, 0i32, new_depth - 1i32)
@@ -1281,7 +1281,7 @@ pub fn search_position(
                 else if score_drop >= 25i32 { scale = (scale * 130u64) / 100u64 }
                 if w.flags.use_volatility {
                     if root_ev.volatility > 120i32 { scale = (scale * 120u64) / 100u64 }
-                    else if root_ev.volatility < 40i32 { scale = (scale * 80u64) / 100u64 }
+                    else if root_ev.volatility < 25i32 { scale = (scale * 85u64) / 100u64 }
                 }
             }
             let eff_soft = (limits.soft_ms * scale) / 100u64
