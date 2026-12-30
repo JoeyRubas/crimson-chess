@@ -43,6 +43,14 @@ def load_c_decoder():
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
         ctypes.c_void_p,
     ]
+    if hasattr(lib, "decode_batch_ex"):
+        lib.decode_batch_ex.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int32,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p,
+        ]
     return lib
 
 
@@ -345,11 +353,166 @@ class CrimsonNetV5(nn.Module):
         print(f"Exported {path} (CRMN0005, {sz:,} bytes)")
 
 
+class CrimsonNetV6(nn.Module):
+    """
+    CrimsonNet v6 (CRMN0006): Scalable 16-King-Bucket Wide Asymmetric Dual-Depth NNUE!
+      - Configurable ft_buckets (8 or 16 fine-grained king buckets) with Factorized FT (ZERO inference cost!)
+      - Configurable ft_out (512 or 768 -> half = 256 or 384 self-SCReLU + cross-bilinear)
+      - Keeps ultra-fast L2 = 16 hardware i8x32.sdot main-search deep residual head (zero NPS cliff!)
+      - Full 5-insight architecture: Tension, Volatility, Perspective-Split Online Adapt, Policy, Cross-Bilinear!
+    """
+    def __init__(self, ft_buckets=16, ft_out=512):
+        super().__init__()
+        assert ft_buckets in (8, 16)
+        assert ft_out in (512, 768)
+        self.ft_buckets = ft_buckets
+        self.ft_in = ft_buckets * FT_SHARED
+        self.ft_out = ft_out
+        self.half = ft_out // 2
+        self.l1_in = self.half * 3
+        self.l1_deep = self.half
+
+        self.ft_shared = nn.EmbeddingBag(FT_SHARED + 1, ft_out, mode="sum", padding_idx=FT_SHARED)
+        self.ft_delta = nn.EmbeddingBag(self.ft_in + 1, ft_out, mode="sum", padding_idx=self.ft_in)
+        nn.init.normal_(self.ft_shared.weight, mean=0.0, std=0.032)
+        nn.init.zeros_(self.ft_delta.weight)
+        with torch.no_grad():
+            self.ft_shared.weight[FT_SHARED].zero_()
+            self.ft_delta.weight[self.ft_in].zero_()
+        self.ft_b = nn.Parameter(torch.zeros(ft_out))
+
+        # Wide direct Value Path (l1_in -> 8 buckets, factorized shared + delta)
+        self.out_shared = nn.Parameter(torch.randn(self.l1_in) * 0.025)
+        self.out_delta = nn.Parameter(torch.zeros(OUT_BUCKETS, self.l1_in))
+        self.out_b = nn.Parameter(torch.zeros(OUT_BUCKETS))
+
+        # Insight #1: Direct Tactical Tension Value Path (96 -> 8 buckets)
+        self.ten_val_shared = nn.Parameter(torch.randn(TENSION_IN) * 0.03)
+        self.ten_val_delta = nn.Parameter(torch.zeros(OUT_BUCKETS, TENSION_IN))
+
+        # Main-search Auxiliary L2 (half spatial stm + 96 tension -> 16)
+        self.l1_w = nn.Parameter(torch.randn(L2, self.l1_deep) * 0.035)
+        self.l1_b = nn.Parameter(torch.zeros(L2))
+        self.tension_l2_w = nn.Parameter(torch.randn(TENSION_IN, L2) * 0.04)
+
+        # Asymmetric Dual-Depth Main-Search Nonlinear Residual (16 -> 8 buckets)
+        self.deep_val_shared = nn.Parameter(torch.randn(L2) * 0.04)
+        self.deep_val_delta = nn.Parameter(torch.zeros(OUT_BUCKETS, L2))
+
+        # Insight #2: Epistemic Volatility Head (16 -> 1)
+        self.vol_w = nn.Parameter(torch.randn(L2) * 0.04)
+        self.vol_b = nn.Parameter(torch.tensor(0.60))
+
+        # Insight #4: Factorized Bilinear Policy Head (16 -> 64 from, 64 to)
+        self.pol_from_w = nn.Parameter(torch.randn(L2, 64) * 0.08)
+        self.pol_from_b = nn.Parameter(torch.zeros(64))
+        self.pol_to_w = nn.Parameter(torch.randn(L2, 64) * 0.08)
+        self.pol_to_b = nn.Parameter(torch.zeros(64))
+
+    def _embed_sum(self, idx):
+        is_pad = (idx == self.ft_in)
+        shared_idx = torch.where(is_pad, torch.full_like(idx, FT_SHARED), idx % FT_SHARED)
+        return self.ft_shared(shared_idx) + self.ft_delta(idx) + self.ft_b
+
+    def forward(self, stm_idx, ntm_idx, tension, bucket):
+        acc_stm = self._embed_sum(stm_idx)
+        acc_ntm = self._embed_sum(ntm_idx)
+
+        c_stm = torch.clamp(acc_stm, 0.0, 1.0)
+        c_ntm = torch.clamp(acc_ntm, 0.0, 1.0)
+
+        h = self.half
+        s_stm = c_stm[:, :h] * c_stm[:, :h]
+        s_ntm = c_ntm[:, :h] * c_ntm[:, :h]
+        x_cross = c_stm[:, h:] * c_ntm[:, h:]
+        act1 = torch.cat([s_stm, s_ntm, x_cross], dim=1)
+
+        eff_out_w = self.out_shared.unsqueeze(0) + self.out_delta
+        eff_tv_w = self.ten_val_shared.unsqueeze(0) + self.ten_val_delta
+        val_raw = (act1 * eff_out_w[bucket]).sum(dim=1) + self.out_b[bucket] + (tension * eff_tv_w[bucket]).sum(dim=1)
+
+        z2_pre = F.linear(c_stm[:, :h], self.l1_w, self.l1_b) + (tension @ self.tension_l2_w)
+        z2 = torch.clamp(z2_pre, 0.0, 1.0)
+
+        eff_deep_w = self.deep_val_shared.unsqueeze(0) + self.deep_val_delta
+        val_main = val_raw + (z2 * eff_deep_w[bucket]).sum(dim=1)
+        vol_pred = F.linear(z2, self.vol_w.unsqueeze(0), self.vol_b.unsqueeze(0)).squeeze(-1)
+        pol_from = z2 @ self.pol_from_w + self.pol_from_b
+        pol_to = z2 @ self.pol_to_w + self.pol_to_b
+
+        return val_raw, val_main, vol_pred, pol_from, pol_to
+
+    @torch.no_grad()
+    def clamp_weights_(self):
+        self.ft_shared.weight.clamp_(-1.60, 1.60)
+        self.ft_delta.weight.clamp_(-0.55, 0.55)
+        self.ft_shared.weight[FT_SHARED].zero_()
+        self.ft_delta.weight[self.ft_in].zero_()
+        self.ft_b.clamp_(-1.98, 1.98)
+        self.out_shared.clamp_(-1.55, 1.55)
+        self.out_delta.clamp_(-0.43, 0.43)
+        self.ten_val_shared.clamp_(-4.0, 4.0)
+        self.ten_val_delta.clamp_(-1.5, 1.5)
+        self.l1_w.clamp_(-1.98, 1.98)
+        self.tension_l2_w.clamp_(-8.0, 8.0)
+        self.deep_val_shared.clamp_(-3.0, 3.0)
+        self.deep_val_delta.clamp_(-1.0, 1.0)
+        self.vol_w.clamp_(-8.0, 8.0)
+        self.pol_from_w.clamp_(-7.9, 7.9)
+        self.pol_to_w.clamp_(-7.9, 7.9)
+
+    @torch.no_grad()
+    def export_cnn(self, path):
+        def q_i16(t, scale):
+            return np.clip(np.round(t.detach().cpu().numpy() * scale), -32767, 32767).astype("<i2")
+
+        def q_i16_clamp127(t, scale):
+            return np.clip(np.round(t.detach().cpu().numpy() * scale), -127, 127).astype("<i2")
+
+        def q_i8(t, scale):
+            return np.clip(np.round(t.detach().cpu().numpy() * scale), -127, 127).astype("i1")
+
+        def q_i32(t, scale):
+            return np.clip(np.round(t.detach().cpu().numpy() * scale), -2147483647, 2147483647).astype("<i4")
+
+        ft_folded = self.ft_shared.weight[:FT_SHARED].repeat(self.ft_buckets, 1) + self.ft_delta.weight[:self.ft_in]
+        out_folded = self.out_shared.unsqueeze(0) + self.out_delta
+        tv_folded = self.ten_val_shared.unsqueeze(0) + self.ten_val_delta
+        dv_folded = self.deep_val_shared.unsqueeze(0) + self.deep_val_delta
+
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        header = struct.pack(
+            "<8s6I", b"CRMN0006", 6, self.ft_buckets, self.ft_out, L2, TENSION_IN, OUT_BUCKETS,
+        )
+        with open(path, "wb") as f:
+            f.write(header)
+            f.write(q_i16(ft_folded, 255.0).tobytes())
+            f.write(q_i16(self.ft_b, 255.0).tobytes())
+            f.write(q_i16_clamp127(out_folded, 64.0).tobytes())
+            f.write(q_i32(self.out_b, 16320.0).tobytes())
+            f.write(q_i16(tv_folded, 255.0).tobytes())
+            f.write(q_i8(self.l1_w, 64.0).tobytes())
+            f.write(q_i32(self.l1_b, 16320.0).tobytes())
+            f.write(q_i16(self.tension_l2_w, 255.0).tobytes())
+            f.write(q_i16(dv_folded, 256.0).tobytes())
+            f.write(q_i16(self.vol_w, 256.0).tobytes())
+            f.write(q_i32(self.vol_b.view(1), 32640.0).tobytes())
+            f.write(q_i8(self.pol_from_w, 16.0).tobytes())
+            f.write(q_i16(self.pol_from_b, 16.0).tobytes())
+            f.write(q_i8(self.pol_to_w, 16.0).tobytes())
+            f.write(q_i16(self.pol_to_b, 16.0).tobytes())
+        sz = os.path.getsize(path)
+        print(f"Exported {path} (CRMN0006 {self.ft_buckets}B x {self.ft_out}FT, {sz:,} bytes)")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", nargs="+", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--arch", choices=["v4", "v5"], default="v5")
+    ap.add_argument("--arch", choices=["v4", "v5", "v6"], default="v6")
+    ap.add_argument("--ft-buckets", type=int, choices=[8, 16], default=16)
+    ap.add_argument("--ft-out", type=int, choices=[512, 768], default=512)
+    ap.add_argument("--phase-wdl", action="store_true", help="Use phase-adaptive WDL blend (higher game outcome weight in endgame)")
     ap.add_argument("--ckpt-out", default="")
     ap.add_argument("--resume", default="")
     ap.add_argument("--epochs", type=float, default=1.5)
@@ -442,15 +605,24 @@ def main():
     pt_np = np.empty((B,), dtype=np.int64)
     qt_np = np.empty((B,), dtype=np.float32)
 
+    ft_buckets_eff = args.ft_buckets if args.arch == "v6" else 8
     def decode_to_device(idx_slice):
         b = len(idx_slice)
         idx_c = np.ascontiguousarray(idx_slice, dtype=np.int64)
-        lib.decode_batch(
-            raw.ctypes.data, idx_c.ctypes.data, ctypes.c_int64(b),
-            stm_np.ctypes.data, ntm_np.ctypes.data, ten_np.ctypes.data,
-            bkt_np.ctypes.data, scp_np.ctypes.data, wdl_np.ctypes.data,
-            vol_np.ctypes.data, pf_np.ctypes.data, pt_np.ctypes.data, qt_np.ctypes.data,
-        )
+        if ft_buckets_eff != 8:
+            lib.decode_batch_ex(
+                raw.ctypes.data, idx_c.ctypes.data, ctypes.c_int64(b), ctypes.c_int32(ft_buckets_eff),
+                stm_np.ctypes.data, ntm_np.ctypes.data, ten_np.ctypes.data,
+                bkt_np.ctypes.data, scp_np.ctypes.data, wdl_np.ctypes.data,
+                vol_np.ctypes.data, pf_np.ctypes.data, pt_np.ctypes.data, qt_np.ctypes.data,
+            )
+        else:
+            lib.decode_batch(
+                raw.ctypes.data, idx_c.ctypes.data, ctypes.c_int64(b),
+                stm_np.ctypes.data, ntm_np.ctypes.data, ten_np.ctypes.data,
+                bkt_np.ctypes.data, scp_np.ctypes.data, wdl_np.ctypes.data,
+                vol_np.ctypes.data, pf_np.ctypes.data, pt_np.ctypes.data, qt_np.ctypes.data,
+            )
         return (
             torch.from_numpy(stm_np[:b]).to(device, dtype=torch.long),
             torch.from_numpy(ntm_np[:b]).to(device, dtype=torch.long),
@@ -464,7 +636,12 @@ def main():
             torch.from_numpy(qt_np[:b]).to(device),
         )
 
-    model = (CrimsonNetV5() if args.arch == "v5" else CrimsonNetV2()).to(device)
+    if args.arch == "v6":
+        model = CrimsonNetV6(ft_buckets=args.ft_buckets, ft_out=args.ft_out).to(device)
+    elif args.arch == "v5":
+        model = CrimsonNetV5().to(device)
+    else:
+        model = CrimsonNetV2().to(device)
     if args.resume and os.path.exists(args.resume):
         print(f"Resuming weights from {args.resume}")
         model.load_state_dict(torch.load(args.resume, map_location=device, weights_only=True))
@@ -494,13 +671,16 @@ def main():
         # Normalize BCE to match MSE scale (~0.18 factor) + sharp decisive gradients
         return ((0.18 * bce + 0.50 * mse) * val_weight).mean()
 
+    phase_lambdas = torch.tensor([0.36, 0.42, 0.48, 0.54, 0.58, 0.62, 0.66, 0.70], device=device)
+
     def compute_losses(batch):
         stm, ntm, ten, bkt, scp, wdl, vol, pf, pt, qt = batch
         val_raw, val_main, vol_pred, pol_from, pol_to = model(stm, ntm, ten, bkt)
 
         scale = EVAL_SCALE / args.wdl_scale
         search_wdl = torch.sigmoid(scp / args.wdl_scale)
-        target_wdl = args.wdl_lambda * search_wdl + (1.0 - args.wdl_lambda) * wdl
+        lam = phase_lambdas[bkt] if args.phase_wdl else args.wdl_lambda
+        target_wdl = lam * search_wdl + (1.0 - lam) * wdl
         val_weight = 0.25 + 0.75 * qt
 
         # Joint Asymmetric Dual-Depth Calibration: both QSearch (val_raw) and Main Search (val_main) share the exact WDL scale!

@@ -210,13 +210,13 @@ pub fn SearchWorker.decay_online_weights(mut w: SearchWorker) {
 fn eval_pos(mut w: SearchWorker, b: Board, ply: u64, att: AttackTables, net: CrimsonNet, need_aux: bool) -> EvalOutput {
     if net.loaded {
         acc_ensure(mut w.acc, net, b, ply)
-        let a_off = ply * NN_FT_OUT
+        let a_off = ply * NN_MAX_FT_OUT
         let z_off = ply * NN_MAX_LATENT
         let o_off = b.side.to_u64() * NN_MAX_LATENT
         let out = nnue_evaluate(
             net,
-            w.acc.white.view_of()[a_off..(a_off + NN_FT_OUT)],
-            w.acc.black.view_of()[a_off..(a_off + NN_FT_OUT)],
+            w.acc.white.view_of()[a_off..(a_off + net.ft_out)],
+            w.acc.black.view_of()[a_off..(a_off + net.ft_out)],
             b,
             att,
             w.flags,
@@ -640,7 +640,7 @@ fn qsearch(
         }
 
         if net.loaded {
-            acc_record_move(mut w.acc, ply, b, m)
+            acc_record_move(mut w.acc, ply, b, m, net.ft_buckets)
         }
         let undo = b.do_move(m, z)
         let score = -qsearch(mut w, mut b, -beta, -alpha, ply + 1u64, att, z, tt, net, stop_flag)
@@ -834,7 +834,7 @@ fn alphabeta(
                 for pi in 0..pc_n {
                     let pm = w.move_lists[ply].moves[pi]
                     if !see_ge(b, pm, pc_beta - static_eval, att) { continue }
-                    if net.loaded { acc_record_move(mut w.acc, ply, b, pm) }
+                    if net.loaded { acc_record_move(mut w.acc, ply, b, pm, net.ft_buckets) }
                     let p_undo = b.do_move(pm, z)
                     let q_sc = -qsearch(mut w, mut b, -pc_beta, -pc_beta + 1i32, ply + 1u64, att, z, tt, net, stop_flag)
                     let pc_sc = if q_sc >= pc_beta {
@@ -970,7 +970,7 @@ fn alphabeta(
         w.piece_stack[ply] = pc
 
         if net.loaded {
-            acc_record_move(mut w.acc, ply, b, m)
+            acc_record_move(mut w.acc, ply, b, m, net.ft_buckets)
         }
         let undo = b.do_move(m, z)
         let gives_chk = b.in_check(att)

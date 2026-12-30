@@ -17,10 +17,21 @@ static const uint8_t KING_BUCKET[64] = {
     7, 7, 7, 7, 7, 7, 7, 7,
 };
 
-static inline uint32_t nn_feature_idx(int persp, int ksq_raw, int pc, int sq) {
+static const uint8_t KING_BUCKET_16[64] = {
+     0,  1,  2,  3,  3,  2,  1,  0,
+     4,  5,  6,  7,  7,  6,  5,  4,
+     8,  8,  9,  9,  9,  9,  8,  8,
+    10, 10, 11, 11, 11, 11, 10, 10,
+    12, 12, 13, 13, 13, 13, 12, 12,
+    12, 12, 13, 13, 13, 13, 12, 12,
+    14, 14, 15, 15, 15, 15, 14, 14,
+    14, 14, 15, 15, 15, 15, 14, 14,
+};
+
+static inline uint32_t nn_feature_idx_bkt(int persp, int ksq_raw, int pc, int sq, int ft_buckets) {
     int ksq_rel = (persp == 0) ? ksq_raw : (ksq_raw ^ 56);
     int mirror = ((ksq_rel & 7) >= 4) ? 7 : 0;
-    int bucket = KING_BUCKET[ksq_rel];
+    int bucket = (ft_buckets == 16) ? KING_BUCKET_16[ksq_rel] : KING_BUCKET[ksq_rel];
     int p_rel = (persp == 0) ? pc : (((pc < 6 ? 1 : 0) * 6) + (pc < 6 ? pc : pc - 6));
     int sq_rel = ((persp == 0) ? sq : (sq ^ 56)) ^ mirror;
     return (uint32_t)(bucket * 768 + p_rel * 64 + sq_rel);
@@ -38,10 +49,11 @@ static inline uint32_t nn_feature_idx(int persp, int ksq_raw, int pc, int sq) {
 //   pol_from:  [B] int64 (0..63, perspective-flipped)
 //   pol_to:    [B] int64 (0..63, perspective-flipped)
 //   is_quiet:  [B] float32 (1.0 or 0.0)
-void decode_batch(
+void decode_batch_ex(
     const uint8_t* raw,
     const int64_t* indices,
     int64_t B,
+    int32_t ft_buckets,
     int32_t* stm_idx,
     int32_t* ntm_idx,
     float* tension,
@@ -53,7 +65,7 @@ void decode_batch(
     int64_t* pol_to,
     float* is_quiet
 ) {
-    const int32_t PAD = 6144;
+    const int32_t PAD = ft_buckets * 768;
     memset(tension, 0, (size_t)B * 96 * sizeof(float));
 
     for (int64_t i = 0; i < B; i++) {
@@ -87,8 +99,8 @@ void decode_batch(
             tmp &= tmp - 1;
             int pc = (k & 1) ? (nib[k >> 1] >> 4) : (nib[k >> 1] & 15);
             if (pc < 12) {
-                uint32_t fw = nn_feature_idx(0, ksq_w, pc, sq);
-                uint32_t fb = nn_feature_idx(1, ksq_b, pc, sq);
+                uint32_t fw = nn_feature_idx_bkt(0, ksq_w, pc, sq, ft_buckets);
+                uint32_t fb = nn_feature_idx_bkt(1, ksq_b, pc, sq, ft_buckets);
                 if (stm == 0) {
                     si[k] = (int32_t)fw;
                     ni[k] = (int32_t)fb;
@@ -136,4 +148,22 @@ void decode_batch(
         pol_to[i] = (((best_m >> 6) & 63) ^ flip) ^ mirror;
         is_quiet[i] = (sflags & 1) ? 1.0f : 0.0f;
     }
+}
+
+void decode_batch(
+    const uint8_t* raw,
+    const int64_t* indices,
+    int64_t B,
+    int32_t* stm_idx,
+    int32_t* ntm_idx,
+    float* tension,
+    int64_t* bucket,
+    float* score_cp,
+    float* wdl,
+    float* vol_cp,
+    int64_t* pol_from,
+    int64_t* pol_to,
+    float* is_quiet
+) {
+    decode_batch_ex(raw, indices, B, 8, stm_idx, ntm_idx, tension, bucket, score_cp, wdl, vol_cp, pol_from, pol_to, is_quiet);
 }
