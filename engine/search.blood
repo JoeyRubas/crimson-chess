@@ -137,7 +137,7 @@ pub fn SearchWorker.new(thread_id: u64, flags: InsightFlags) -> SearchWorker {
         let ld = std.f64.ln(d.to_f64())
         for m in 1..64u64 {
             let lm = std.f64.ln(m.to_f64())
-            let r = ((0.85f64 + (ld * lm) / 2.05f64) * 1024.0f64).to_i32()
+            let r = (0.75f64 + (ld * lm) / 2.25f64).to_i32()
             lmr_table[d * 64u64 + m] = r
         }
     }
@@ -565,6 +565,7 @@ fn qsearch(
     alpha_in: i32,
     beta: i32,
     ply: u64,
+    in_chk: bool,
     att: AttackTables,
     z: Zobrist,
     tt: TranspositionTable,
@@ -585,7 +586,6 @@ fn qsearch(
         return 0i32
     }
 
-    let in_chk = b.in_check(att)
     let alpha = alpha_in
 
     let ttp = tt.probe(b.hash, ply.to_i32())
@@ -659,7 +659,8 @@ fn qsearch(
             acc_record_move(mut w.acc, ply, b, m, net.ft_buckets)
         }
         let undo = b.do_move(m, z)
-        let score = -qsearch(mut w, mut b, -beta, -alpha, ply + 1u64, att, z, tt, net, stop_flag)
+        let q_chk = b.in_check(att)
+        let score = -qsearch(mut w, mut b, -beta, -alpha, ply + 1u64, q_chk, att, z, tt, net, stop_flag)
         b.undo_move(m, undo)
 
         if w.stopped { return 0i32 }
@@ -690,6 +691,7 @@ fn alphabeta(
     beta_in: i32,
     ply: u64,
     cutnode: bool,
+    in_chk: bool,
     att: AttackTables,
     z: Zobrist,
     tt: TranspositionTable,
@@ -710,14 +712,13 @@ fn alphabeta(
         w.killers[(ply + 1u64) * 2u64 + 1u64] = MOVE_NONE
     }
 
-    let in_chk = b.in_check(att)
     let depth = depth_in
     if in_chk && ply < MAX_PLY - 4u64 {
         depth += 1i32
     }
 
     if depth <= 0i32 {
-        return qsearch(mut w, mut b, alpha_in, beta_in, ply, att, z, tt, net, stop_flag)
+        return qsearch(mut w, mut b, alpha_in, beta_in, ply, in_chk, att, z, tt, net, stop_flag)
     }
 
     w.nodes += 1u64
@@ -795,7 +796,7 @@ fn alphabeta(
 
     if !is_pv && !in_chk && excl == MOVE_NONE {
         // 1. Reverse Futility Pruning (Volatility-scaled)
-        if depth <= 8i32 {
+        if depth <= 7i32 {
             let rfp_margin = depth * (if improving { 65i32 } else { 85i32 }) + vol_margin_adj
             if static_eval - rfp_margin >= beta {
                 return static_eval
@@ -804,7 +805,7 @@ fn alphabeta(
 
         // 2. Razoring
         if depth <= 3i32 && static_eval + 240i32 * depth + vol_margin_adj <= alpha {
-            let q = qsearch(mut w, mut b, alpha, beta, ply, att, z, tt, net, stop_flag)
+            let q = qsearch(mut w, mut b, alpha, beta, ply, false, att, z, tt, net, stop_flag)
             if q <= alpha {
                 return q
             }
@@ -821,7 +822,7 @@ fn alphabeta(
                     acc_record_null(mut w.acc, ply, b)
                 }
                 let old_ep = b.do_null_move(z)
-                let null_score = -alphabeta(mut w, mut b, depth - 1i32 - r_adj, -beta, -beta + 1i32, ply + 1u64, !cutnode, att, z, tt, net, stop_flag)
+                let null_score = -alphabeta(mut w, mut b, depth - 1i32 - r_adj, -beta, -beta + 1i32, ply + 1u64, !cutnode, false, att, z, tt, net, stop_flag)
                 b.undo_null_move(old_ep, z)
                 if w.stopped { return 0i32 }
                 if null_score >= beta {
@@ -831,7 +832,7 @@ fn alphabeta(
                     }
                     // Verification search at high depth to prevent zugzwang blunders
                     w.nmp_min_ply = ply + ((3i32 * (depth - r_adj)) / 4i32).to_u64()
-                    let v_score = alphabeta(mut w, mut b, depth - r_adj, beta - 1i32, beta, ply, false, att, z, tt, net, stop_flag)
+                    let v_score = alphabeta(mut w, mut b, depth - r_adj, beta - 1i32, beta, ply, false, false, att, z, tt, net, stop_flag)
                     w.nmp_min_ply = 0u64
                     if w.stopped { return 0i32 }
                     if v_score >= beta {
@@ -858,9 +859,10 @@ fn alphabeta(
                     if !see_ge(b, pm, pc_beta - static_eval, att) { continue }
                     if net.loaded { acc_record_move(mut w.acc, ply, b, pm, net.ft_buckets) }
                     let p_undo = b.do_move(pm, z)
-                    let q_sc = -qsearch(mut w, mut b, -pc_beta, -pc_beta + 1i32, ply + 1u64, att, z, tt, net, stop_flag)
+                    let p_chk = b.in_check(att)
+                    let q_sc = -qsearch(mut w, mut b, -pc_beta, -pc_beta + 1i32, ply + 1u64, p_chk, att, z, tt, net, stop_flag)
                     let pc_sc = if q_sc >= pc_beta {
-                        -alphabeta(mut w, mut b, pc_depth, -pc_beta, -pc_beta + 1i32, ply + 1u64, !cutnode, att, z, tt, net, stop_flag)
+                        -alphabeta(mut w, mut b, pc_depth, -pc_beta, -pc_beta + 1i32, ply + 1u64, !cutnode, p_chk, att, z, tt, net, stop_flag)
                     } else {
                         q_sc
                     }
@@ -1006,14 +1008,14 @@ fn alphabeta(
             if is_quiet {
                 let lmp_base = if improving { 3i32 + depth * depth } else { (3i32 + depth * depth) / 2i32 + 1i32 }
                 let lmp_lim = if w.flags.use_volatility && vol > 120i32 { lmp_base + 3i32 } else { lmp_base }
-                if !in_chk && depth <= 8i32 && moves_played >= lmp_lim {
+                if !in_chk && depth <= 6i32 && moves_played >= lmp_lim {
                     continue
                 }
-                if !in_chk && depth <= 7i32 && static_eval + 105i32 * depth + 80i32 + vol_margin_adj <= alpha {
+                if !in_chk && depth <= 5i32 && static_eval + 115i32 * depth + 85i32 + vol_margin_adj <= alpha {
                     continue
                 }
                 // Pure history pruning for terrible quiet moves at shallow depth
-                if !in_chk && depth <= 5i32 && moves_played >= 3i32 {
+                if !in_chk && depth <= 4i32 && moves_played >= 3i32 {
                     let qh = get_quiet_history(w, b.side, pc, m, ply)
                     if qh < -2500i32 * depth {
                         continue
@@ -1036,7 +1038,7 @@ fn alphabeta(
             let s_beta = std.num.max<i32>(ttp.score - depth * 2i32, -SCORE_MATE_IN_MAX)
             let s_depth = (depth - 1i32) / 2i32
             w.excluded[ply] = m
-            let s_score = alphabeta(mut w, mut b, s_depth, s_beta - 1i32, s_beta, ply, cutnode, att, z, tt, net, stop_flag)
+            let s_score = alphabeta(mut w, mut b, s_depth, s_beta - 1i32, s_beta, ply, cutnode, in_chk, att, z, tt, net, stop_flag)
             w.excluded[ply] = MOVE_NONE
             if w.stopped { return 0i32 }
             if s_score < s_beta {
@@ -1072,50 +1074,50 @@ fn alphabeta(
         let score: i32 = 0i32
 
         if moves_played == 0i32 {
-            score = -alphabeta(mut w, mut b, new_depth, -beta, -alpha, ply + 1u64, false, att, z, tt, net, stop_flag)
+            score = -alphabeta(mut w, mut b, new_depth, -beta, -alpha, ply + 1u64, false, gives_chk, att, z, tt, net, stop_flag)
         } else {
             let red: i32 = 0i32
-            if depth >= 2i32 && moves_played >= (if is_pv { 2i32 } else { 1i32 }) && !is_good_cap {
+            if depth >= 3i32 && moves_played >= (if is_pv { 2i32 } else { 1i32 }) && !is_good_cap {
                 let d_idx = std.num.min<u64>(depth.to_u64(), 63u64)
                 let m_idx = std.num.min<u64>(moves_played.to_u64(), 63u64)
-                let r1024 = w.lmr_table[d_idx * 64u64 + m_idx]
-                if is_pv { r1024 -= 1024i32 }
-                if !tt_pv { r1024 += 1024i32 }
-                if cutnode { r1024 += 1024i32 }
-                if improving { r1024 -= 768i32 }
-                if gives_chk { r1024 -= 1024i32 }
+                red = w.lmr_table[d_idx * 64u64 + m_idx]
+                if is_pv { red -= 1i32 }
+                if !tt_pv { red += 1i32 }
+                if cutnode { red += 1i32 }
+                if improving { red -= 1i32 }
+                if gives_chk { red -= 1i32 }
                 if is_quiet {
-                    if tt_cap { r1024 += 896i32 }
+                    if tt_cap { red += 1i32 }
                     let h = get_quiet_history(w, mover_side, pc, m, ply)
-                    r1024 -= (h * 1024i32) / 6000i32
-                    // Insight #4: Continuous Fractional Policy-Prior LMR modulation!
+                    red -= h / 6000i32
+                    // Insight #4: Legal-quiet-centered Policy-Prior LMR modulation (boost top moves, prune bottom tail!)
                     if w.flags.use_policy_head && w.policy_valid[ply] {
                         let pl_rel = get_policy_logit(w, mover_side, mover_ksq, m, ply) - w.policy_mean[ply]
-                        let pol_adj = std.num.clamp<i32>(pl_rel * 16i32, -1024i32, 1280i32)
-                        r1024 -= pol_adj
+                        if pl_rel > 40i32 { red -= 1i32 }
+                        else if !is_pv && pl_rel < -45i32 && h < 0i32 && !gives_chk { red += 1i32 }
                     }
                 } else {
                     // Bad capture: moderate reduction modulated by capture history
                     let ch = w.cap_history[(pc.to_u64() * 64u64 + move_to(m)) * 6u64 + victim_pt.to_u64()]
-                    r1024 = r1024 / 2i32 - (ch * 1024i32) / 6000i32
+                    red = red / 2i32 - ch / 6000i32
                 }
-                // Insight #2: Continuous Fractional Volatility LMR (smooth calm reduction -> storm extension, zero cliff!)
+                // Insight #2: Volatility-modulated LMR (only reduce extra on truly dead-calm sigma < 25 cp!)
                 if w.flags.use_volatility {
-                    let vol_adj = std.num.clamp<i32>((50i32 - vol) * 10i32, -1024i32, 640i32)
-                    r1024 += vol_adj
+                    if vol < 25i32 { red += 1i32 }
+                    else if vol > 130i32 { red -= 1i32 }
                 }
-                red = std.num.clamp<i32>((r1024 + 512i32) >> 10i32, 0i32, new_depth - 1i32)
+                red = std.num.clamp<i32>(red, 0i32, new_depth - 1i32)
             }
 
-            score = -alphabeta(mut w, mut b, new_depth - red, -alpha - 1i32, -alpha, ply + 1u64, true, att, z, tt, net, stop_flag)
+            score = -alphabeta(mut w, mut b, new_depth - red, -alpha - 1i32, -alpha, ply + 1u64, true, gives_chk, att, z, tt, net, stop_flag)
             if score > alpha && red > 0i32 {
                 let do_deeper = score > best_score + 50i32 + 2i32 * new_depth
                 let do_shallower = score < best_score + new_depth
                 let adj_depth = new_depth + (if do_deeper { 1i32 } else { 0i32 }) - (if do_shallower { 1i32 } else { 0i32 })
-                score = -alphabeta(mut w, mut b, adj_depth, -alpha - 1i32, -alpha, ply + 1u64, !cutnode, att, z, tt, net, stop_flag)
+                score = -alphabeta(mut w, mut b, adj_depth, -alpha - 1i32, -alpha, ply + 1u64, !cutnode, gives_chk, att, z, tt, net, stop_flag)
             }
             if score > alpha && score < beta {
-                score = -alphabeta(mut w, mut b, new_depth, -beta, -alpha, ply + 1u64, false, att, z, tt, net, stop_flag)
+                score = -alphabeta(mut w, mut b, new_depth, -beta, -alpha, ply + 1u64, false, gives_chk, att, z, tt, net, stop_flag)
             }
         }
 
@@ -1251,8 +1253,9 @@ pub fn search_position(
     }
     best_move = root_ml.moves[0]
 
+    let root_in_chk = b.in_check(att)
     if root_ml.len == 1u64 && limits.soft_ms > 0u64 && !limits.infinite {
-        let _ = alphabeta(mut w, mut b, 1i32, -SCORE_INF, SCORE_INF, 0u64, false, att, z, tt, net, stop_flag)
+        let _ = alphabeta(mut w, mut b, 1i32, -SCORE_INF, SCORE_INF, 0u64, false, root_in_chk, att, z, tt, net, stop_flag)
         return SearchResult {
             best_move: root_ml.moves[0],
             score: root_ev.score,
@@ -1287,7 +1290,7 @@ pub fn search_position(
         let fail_high_cnt: i32 = 0i32
         while true {
             let asp_depth = std.num.max<i32>(depth - fail_high_cnt, 1i32)
-            score = alphabeta(mut w, mut b, asp_depth, alpha, beta, 0u64, false, att, z, tt, net, stop_flag)
+            score = alphabeta(mut w, mut b, asp_depth, alpha, beta, 0u64, false, root_in_chk, att, z, tt, net, stop_flag)
             if w.stopped { break }
             if score <= alpha {
                 beta = (alpha + beta) / 2i32
