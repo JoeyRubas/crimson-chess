@@ -69,8 +69,10 @@ class CrimsonNetV2(nn.Module):
         self.l1_b = nn.Parameter(torch.zeros(L2))
         self.tension_l2_w = nn.Parameter(torch.randn(TENSION_IN, L2) * 0.04)
 
-        # Aux value probe (trains L2 latent space z2 to represent value residuals for Insight #3!)
-        self.aux_val_w = nn.Parameter(torch.randn(L2) * 0.05)
+        # Asymmetric Dual-Depth Main-Search Nonlinear Residual (16 -> 8 buckets, factorized shared + delta)
+        # Fuses spatial stm[0..256] + 96 Tactical Tension bits through L2 into main-search value at ~2ns cost!
+        self.deep_val_shared = nn.Parameter(torch.randn(L2) * 0.04)
+        self.deep_val_delta = nn.Parameter(torch.zeros(OUT_BUCKETS, L2))
 
         # Insight #2: Epistemic Volatility Head (16 -> 1)
         self.vol_w = nn.Parameter(torch.randn(L2) * 0.04)
@@ -105,16 +107,17 @@ class CrimsonNetV2(nn.Module):
         eff_tv_w = self.ten_val_shared.unsqueeze(0) + self.ten_val_delta
         val_raw = (act1 * eff_out_w[bucket]).sum(dim=1) + self.out_b[bucket] + (tension * eff_tv_w[bucket]).sum(dim=1)
 
-        # Main-search Auxiliary L2 (uses STM's spatial c_stm[0..256] + Tension -> sharp Policy & Volatility!)
-        z2_pre = F.linear(c_stm[:, :HALF].detach(), self.l1_w, self.l1_b) + (tension @ self.tension_l2_w)
+        # Main-search Auxiliary L2 (un-detached spatial c_stm[0..256] + Tension -> Dual-Depth Value, Volatility & Policy!)
+        z2_pre = F.linear(c_stm[:, :HALF], self.l1_w, self.l1_b) + (tension @ self.tension_l2_w)
         z2 = torch.clamp(z2_pre, 0.0, 1.0)
 
-        aux_val = (z2 * self.aux_val_w).sum(dim=1)
+        eff_deep_w = self.deep_val_shared.unsqueeze(0) + self.deep_val_delta
+        val_main = val_raw + (z2 * eff_deep_w[bucket]).sum(dim=1)
         vol_pred = F.linear(z2, self.vol_w.unsqueeze(0), self.vol_b.unsqueeze(0)).squeeze(-1)
         pol_from = z2 @ self.pol_from_w + self.pol_from_b
         pol_to = z2 @ self.pol_to_w + self.pol_to_b
 
-        return val_raw, aux_val, vol_pred, pol_from, pol_to
+        return val_raw, val_main, vol_pred, pol_from, pol_to
 
     @torch.no_grad()
     def clamp_weights_(self):
@@ -130,6 +133,8 @@ class CrimsonNetV2(nn.Module):
         self.ten_val_delta.clamp_(-1.5, 1.5)
         self.l1_w.clamp_(-1.98, 1.98)
         self.tension_l2_w.clamp_(-8.0, 8.0)
+        self.deep_val_shared.clamp_(-3.0, 3.0)
+        self.deep_val_delta.clamp_(-1.0, 1.0)
         self.vol_w.clamp_(-8.0, 8.0)
         self.pol_from_w.clamp_(-7.9, 7.9)
         self.pol_to_w.clamp_(-7.9, 7.9)
@@ -151,10 +156,11 @@ class CrimsonNetV2(nn.Module):
         ft_folded = self.ft_shared.weight[:FT_SHARED].repeat(FT_BUCKETS, 1) + self.ft_delta.weight[:FT_IN]
         out_folded = self.out_shared.unsqueeze(0) + self.out_delta
         tv_folded = self.ten_val_shared.unsqueeze(0) + self.ten_val_delta
+        dv_folded = self.deep_val_shared.unsqueeze(0) + self.deep_val_delta
 
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         header = struct.pack(
-            "<8s6I", b"CRMN0002", 2, FT_IN, FT_OUT, L2, TENSION_IN, OUT_BUCKETS,
+            "<8s6I", b"CRMN0004", 4, FT_IN, FT_OUT, L2, TENSION_IN, OUT_BUCKETS,
         )
         with open(path, "wb") as f:
             f.write(header)
@@ -166,6 +172,7 @@ class CrimsonNetV2(nn.Module):
             f.write(q_i8(self.l1_w, 64.0).tobytes())
             f.write(q_i32(self.l1_b, 16320.0).tobytes())
             f.write(q_i16(self.tension_l2_w, 255.0).tobytes())
+            f.write(q_i16(dv_folded, 256.0).tobytes())
             f.write(q_i16(self.vol_w, 256.0).tobytes())
             f.write(q_i32(self.vol_b.view(1), 32640.0).tobytes())
             f.write(q_i8(self.pol_from_w, 16.0).tobytes())
@@ -299,7 +306,7 @@ def main():
         print(f"Resuming weights from {args.resume}")
         model.load_state_dict(torch.load(args.resume, map_location=device, weights_only=True))
 
-    delta_params = [model.ft_delta.weight, model.out_delta, model.ten_val_delta]
+    delta_params = [model.ft_delta.weight, model.out_delta, model.ten_val_delta, model.deep_val_delta]
     delta_ids = {id(p) for p in delta_params}
     base_params = [p for p in model.parameters() if id(p) not in delta_ids]
 
@@ -317,19 +324,26 @@ def main():
     ema_state = None
     ema_decay = args.ema_decay
 
+    def wdl_hybrid_loss(logits, target_wdl, val_weight):
+        # Hybrid BCE (non-vanishing gradients in winning/losing conversion!) + MSE
+        bce = F.binary_cross_entropy_with_logits(logits, target_wdl, reduction="none")
+        mse = (torch.sigmoid(logits) - target_wdl) ** 2
+        # Normalize BCE to match MSE scale (~0.18 factor) + sharp decisive gradients
+        return ((0.18 * bce + 0.50 * mse) * val_weight).mean()
+
     def compute_losses(batch):
         stm, ntm, ten, bkt, scp, wdl, vol, pf, pt, qt = batch
-        val_raw, aux_val, vol_pred, pol_from, pol_to = model(stm, ntm, ten, bkt)
+        val_raw, val_main, vol_pred, pol_from, pol_to = model(stm, ntm, ten, bkt)
 
-        pred_wdl = torch.sigmoid(val_raw * (EVAL_SCALE / args.wdl_scale))
+        scale = EVAL_SCALE / args.wdl_scale
         search_wdl = torch.sigmoid(scp / args.wdl_scale)
         target_wdl = args.wdl_lambda * search_wdl + (1.0 - args.wdl_lambda) * wdl
         val_weight = 0.25 + 0.75 * qt
-        val_loss = (((pred_wdl - target_wdl) ** 2) * val_weight).mean()
 
-        # Aux value probe shapes L2 latent space for Insight #3 Online Adaptation
-        aux_wdl = torch.sigmoid(aux_val * (EVAL_SCALE / args.wdl_scale))
-        aux_loss = (((aux_wdl - target_wdl) ** 2) * val_weight).mean()
+        # Joint Asymmetric Dual-Depth Calibration: both QSearch (val_raw) and Main Search (val_main) share the exact WDL scale!
+        loss_wide = wdl_hybrid_loss(val_raw * scale, target_wdl, val_weight)
+        loss_main = wdl_hybrid_loss(val_main * scale, target_wdl, val_weight)
+        val_loss = 0.60 * loss_main + 0.40 * loss_wide
 
         # Insight #2 Volatility Loss
         outcome_surprise = torch.abs(search_wdl - wdl) * 0.8
@@ -341,8 +355,10 @@ def main():
         pol_ce = 0.5 * (F.cross_entropy(pol_from, pf, reduction="none") + F.cross_entropy(pol_to, pt, reduction="none"))
         pol_loss = (pol_ce * pol_w).mean()
 
-        total = val_loss + 0.15 * aux_loss + 0.10 * vol_loss + 0.15 * pol_loss
-        return total, val_loss, vol_loss, pol_loss
+        # Report pure MSE of val_main for clean apples-to-apples tracking across generations!
+        val_mse_metric = (((torch.sigmoid(val_main * scale) - target_wdl) ** 2) * val_weight).mean()
+        total = val_loss + 0.08 * vol_loss + 0.05 * pol_loss
+        return total, val_mse_metric, vol_loss, pol_loss
 
     best_va = 1e9
     best_state = None
@@ -358,8 +374,8 @@ def main():
             for vs in range(0, val_n, B):
                 vbatch = decode_to_device(val_idx[vs : min(vs + B, val_n)])
                 stm, ntm, ten, bkt, scp, wdl, vol, pf, pt, qt = vbatch
-                val_raw, _, vol_pred, pol_from, pol_to = m(stm, ntm, ten, bkt)
-                pred_wdl = torch.sigmoid(val_raw * (EVAL_SCALE / args.wdl_scale))
+                val_raw, val_main, vol_pred, pol_from, pol_to = m(stm, ntm, ten, bkt)
+                pred_wdl = torch.sigmoid(val_main * (EVAL_SCALE / args.wdl_scale))
                 search_wdl = torch.sigmoid(scp / args.wdl_scale)
                 target_wdl = args.wdl_lambda * search_wdl + (1.0 - args.wdl_lambda) * wdl
                 val_weight = 0.25 + 0.75 * qt

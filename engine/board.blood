@@ -12,6 +12,8 @@ pub struct UndoInfo {
     pub pawn_hash: u64,
     pub non_pawn_hash_w: u64,
     pub non_pawn_hash_b: u64,
+    pub minor_hash: u64,
+    pub major_hash: u64,
 }
 
 pub struct Board {
@@ -27,6 +29,8 @@ pub struct Board {
     pub hash: u64,
     pub pawn_hash: u64,
     pub non_pawn_hash: [u64; 2],
+    pub minor_hash: u64,
+    pub major_hash: u64,
     pub history: Vec<u64>,    // Zobrist hash history for repetition detection
 }
 
@@ -44,6 +48,8 @@ pub fn Board.empty() -> Board {
         hash: 0u64,
         pawn_hash: 0u64,
         non_pawn_hash: [0u64; 2],
+        minor_hash: 0u64,
+        major_hash: 0u64,
         history: Vec.with_capacity<u64>(512u64),
     }
 }
@@ -64,6 +70,12 @@ fn board_put_piece(mut b: Board, pc: u8, sq: u64, z: Zobrist) {
         b.pawn_hash ^= k
     } else {
         b.non_pawn_hash[c] ^= k
+        if pt == PT_KNIGHT || pt == PT_BISHOP || pt == PT_KING {
+            b.minor_hash ^= k
+        }
+        if pt == PT_ROOK || pt == PT_QUEEN || pt == PT_KING {
+            b.major_hash ^= k
+        }
     }
     if pt == PT_KING {
         b.king_sq[c] = sq.to_u8()
@@ -86,6 +98,12 @@ fn board_remove_piece(mut b: Board, pc: u8, sq: u64, z: Zobrist) {
         b.pawn_hash ^= k
     } else {
         b.non_pawn_hash[c] ^= k
+        if pt == PT_KNIGHT || pt == PT_BISHOP || pt == PT_KING {
+            b.minor_hash ^= k
+        }
+        if pt == PT_ROOK || pt == PT_QUEEN || pt == PT_KING {
+            b.major_hash ^= k
+        }
     }
 }
 
@@ -106,6 +124,12 @@ fn board_move_piece(mut b: Board, pc: u8, from: u64, to: u64, z: Zobrist) {
         b.pawn_hash ^= k
     } else {
         b.non_pawn_hash[c] ^= k
+        if pt == PT_KNIGHT || pt == PT_BISHOP || pt == PT_KING {
+            b.minor_hash ^= k
+        }
+        if pt == PT_ROOK || pt == PT_QUEEN || pt == PT_KING {
+            b.major_hash ^= k
+        }
     }
     if pt == PT_KING {
         b.king_sq[c] = to.to_u8()
@@ -211,6 +235,8 @@ pub fn Board.do_move(mut b: Board, m: u32, z: Zobrist) -> UndoInfo {
         pawn_hash: b.pawn_hash,
         non_pawn_hash_w: b.non_pawn_hash[0],
         non_pawn_hash_b: b.non_pawn_hash[1],
+        minor_hash: b.minor_hash,
+        major_hash: b.major_hash,
     }
 
     let us = b.side
@@ -382,6 +408,8 @@ pub fn Board.undo_move(mut b: Board, m: u32, undo: UndoInfo) {
     b.pawn_hash = undo.pawn_hash
     b.non_pawn_hash[0] = undo.non_pawn_hash_w
     b.non_pawn_hash[1] = undo.non_pawn_hash_b
+    b.minor_hash = undo.minor_hash
+    b.major_hash = undo.major_hash
 }
 
 @inline(always)

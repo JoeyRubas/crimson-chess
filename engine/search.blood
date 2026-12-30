@@ -102,10 +102,13 @@ pub struct SearchWorker {
     pub cap_history: Vec<i32>,        // 4608
     pub cont_history: Vec<i16>,       // 589824
 
-    // Correction history (pawn + white non-pawn + black non-pawn + major/minor!)
+    // Correction history (pawn + white/black non-pawn + minor + major + 1-ply continuation!)
     pub pawn_corr: Vec<i32>,          // 32768
     pub non_pawn_w_corr: Vec<i32>,    // 32768
     pub non_pawn_b_corr: Vec<i32>,    // 32768
+    pub minor_corr: Vec<i32>,         // 32768
+    pub major_corr: Vec<i32>,         // 32768
+    pub cont_corr: Vec<i32>,          // 2 * 12 * 64 = 1536
 
     // Root node counts per move (for time management)
     pub root_nodes: [u64; 4096],
@@ -165,6 +168,9 @@ pub fn SearchWorker.new(thread_id: u64, flags: InsightFlags) -> SearchWorker {
         pawn_corr: Vec.filled<i32>(32768u64, 0i32),
         non_pawn_w_corr: Vec.filled<i32>(32768u64, 0i32),
         non_pawn_b_corr: Vec.filled<i32>(32768u64, 0i32),
+        minor_corr: Vec.filled<i32>(32768u64, 0i32),
+        major_corr: Vec.filled<i32>(32768u64, 0i32),
+        cont_corr: Vec.filled<i32>(1536u64, 0i32),
         root_nodes: [0u64; 4096],
         lmr_table,
         online_w: [0.0f32; 16],
@@ -187,6 +193,9 @@ pub fn SearchWorker.clear_heuristics(mut w: SearchWorker) {
     for i in 0..32768u64 { w.pawn_corr[i] = 0i32 }
     for i in 0..32768u64 { w.non_pawn_w_corr[i] = 0i32 }
     for i in 0..32768u64 { w.non_pawn_b_corr[i] = 0i32 }
+    for i in 0..32768u64 { w.minor_corr[i] = 0i32 }
+    for i in 0..32768u64 { w.major_corr[i] = 0i32 }
+    for i in 0..1536u64 { w.cont_corr[i] = 0i32 }
     for i in 0..16u64 { w.online_w[i] = 0.0f32 }
 }
 
@@ -373,17 +382,33 @@ fn get_quiet_score(w: SearchWorker, side: u8, ksq: u8, pc: u8, m: u32, ply: u64)
 
 @inline(always)
 @overflow(wrap)
-fn correction_bonus(w: SearchWorker, b: Board) -> i32 {
+fn correction_bonus(w: SearchWorker, b: Board, ply: u64) -> i32 {
     let c = b.side.to_u64()
     let pidx = c * 16384u64 + (b.pawn_hash & 16383u64)
     let npw = c * 16384u64 + (b.non_pawn_hash[0] & 16383u64)
     let npb = c * 16384u64 + (b.non_pawn_hash[1] & 16383u64)
-    (w.pawn_corr[pidx] + (w.non_pawn_w_corr[npw] * 3i32) / 4i32 + (w.non_pawn_b_corr[npb] * 3i32) / 4i32) / 256i32
+    let midx = c * 16384u64 + (b.minor_hash & 16383u64)
+    let jidx = c * 16384u64 + (b.major_hash & 16383u64)
+    // Normalized 6-way correction sum (total weight = 20/8 = 2.5x, zero over-correction!)
+    let sum = w.pawn_corr[pidx] * 5i32
+        + w.non_pawn_w_corr[npw] * 3i32
+        + w.non_pawn_b_corr[npb] * 3i32
+        + w.minor_corr[midx] * 3i32
+        + w.major_corr[jidx] * 3i32
+    if ply >= 1u64 {
+        let ppc = w.piece_stack[ply - 1u64]
+        let pm = w.move_stack[ply - 1u64]
+        if ppc != NO_PIECE && pm != MOVE_NONE {
+            let cidx = c * 768u64 + ppc.to_u64() * 64u64 + move_to(pm)
+            sum += w.cont_corr[cidx] * 3i32
+        }
+    }
+    sum / 2048i32
 }
 
 @inline(always)
 @overflow(wrap)
-fn update_correction(mut w: SearchWorker, b: Board, diff: i32, depth: i32) {
+fn update_correction(mut w: SearchWorker, b: Board, ply: u64, diff: i32, depth: i32) {
     let c = b.side.to_u64()
     let weight = std.num.min<i32>(depth * depth + 2i32 * depth + 1i32, 128i32)
     let scaled_diff = std.num.clamp<i32>(diff * 256i32, -8192i32, 8192i32)
@@ -393,6 +418,18 @@ fn update_correction(mut w: SearchWorker, b: Board, diff: i32, depth: i32) {
     w.non_pawn_w_corr[npw] = std.num.clamp<i32>((w.non_pawn_w_corr[npw] * (256i32 - weight) + scaled_diff * weight) / 256i32, -16384i32, 16384i32)
     let npb = c * 16384u64 + (b.non_pawn_hash[1] & 16383u64)
     w.non_pawn_b_corr[npb] = std.num.clamp<i32>((w.non_pawn_b_corr[npb] * (256i32 - weight) + scaled_diff * weight) / 256i32, -16384i32, 16384i32)
+    let midx = c * 16384u64 + (b.minor_hash & 16383u64)
+    w.minor_corr[midx] = std.num.clamp<i32>((w.minor_corr[midx] * (256i32 - weight) + scaled_diff * weight) / 256i32, -16384i32, 16384i32)
+    let jidx = c * 16384u64 + (b.major_hash & 16383u64)
+    w.major_corr[jidx] = std.num.clamp<i32>((w.major_corr[jidx] * (256i32 - weight) + scaled_diff * weight) / 256i32, -16384i32, 16384i32)
+    if ply >= 1u64 {
+        let ppc = w.piece_stack[ply - 1u64]
+        let pm = w.move_stack[ply - 1u64]
+        if ppc != NO_PIECE && pm != MOVE_NONE {
+            let cidx = c * 768u64 + ppc.to_u64() * 64u64 + move_to(pm)
+            w.cont_corr[cidx] = std.num.clamp<i32>((w.cont_corr[cidx] * (256i32 - weight) + scaled_diff * weight) / 256i32, -16384i32, 16384i32)
+        }
+    }
 }
 
 @inline(always)
@@ -550,7 +587,7 @@ fn qsearch(
         } else {
             eval_pos(mut w, b, ply, att, net, false).score
         }
-        stand_pat = std.num.clamp<i32>(raw_eval + correction_bonus(w, b), -SCORE_MATE_IN_MAX + 1i32, SCORE_MATE_IN_MAX - 1i32)
+        stand_pat = std.num.clamp<i32>(raw_eval + correction_bonus(w, b, ply), -SCORE_MATE_IN_MAX + 1i32, SCORE_MATE_IN_MAX - 1i32)
         if stand_pat >= beta {
             return stand_pat
         }
@@ -713,7 +750,7 @@ fn alphabeta(
         let hm_scale = 200i32 - b.halfmove.to_i32()
         raw_eval = (ev.score * hm_scale) / 200i32
         vol = if w.flags.use_volatility { ev.volatility } else { 60i32 }
-        pure_eval = std.num.clamp<i32>(raw_eval + correction_bonus(w, b), -SCORE_MATE_IN_MAX + 1i32, SCORE_MATE_IN_MAX - 1i32)
+        pure_eval = std.num.clamp<i32>(raw_eval + correction_bonus(w, b, ply), -SCORE_MATE_IN_MAX + 1i32, SCORE_MATE_IN_MAX - 1i32)
         // Store pure static eval (never polluted by shallow TT bounds) for accurate `improving` signal!
         w.eval_stack[ply] = pure_eval
         w.vol_stack[ply] = vol
@@ -1056,7 +1093,7 @@ fn alphabeta(
                 || (bound == TT_UPPER && best_score < static_eval) {
                 if raw_eval != SCORE_NONE && best_score > -SCORE_MATE_IN_MAX && best_score < SCORE_MATE_IN_MAX {
                     let diff = best_score - raw_eval
-                    update_correction(mut w, b, diff, depth)
+                    update_correction(mut w, b, ply, diff, depth)
                     // Insight #3: Online Search-Tree Residual Adaptation!
                     update_online_adapt(mut w, ply, diff, depth)
                 }

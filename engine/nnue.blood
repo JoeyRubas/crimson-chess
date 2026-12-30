@@ -39,6 +39,7 @@ pub struct CrimsonNet {
     pub l1_w: Vec<i8>,           // 16 * 256 (QW=64, main-search aux L2)
     pub l1_b: Vec<i32>,          // 16 (scaled by 16320)
     pub tension_l2_w: Vec<i16>,  // 96 * 16 (scaled by 255 -> << 6)
+    pub deep_val_w: Vec<i16>,    // 8 * 16 (Asymmetric Dual-Depth main-search residual, scaled by 256)
     pub vol_w: Vec<i16>,         // 16 (scaled by 256)
     pub vol_b: i32,              // scaled by 32640
     pub pol_from_w: Vec<i8>,     // 16 * 64 (scale 16)
@@ -58,6 +59,7 @@ pub fn CrimsonNet.empty() -> CrimsonNet {
         l1_w: Vec.new<i8>(),
         l1_b: Vec.new<i32>(),
         tension_l2_w: Vec.new<i16>(),
+        deep_val_w: Vec.new<i16>(),
         vol_w: Vec.new<i16>(),
         vol_b: 0i32,
         pol_from_w: Vec.new<i8>(),
@@ -102,9 +104,13 @@ pub fn CrimsonNet.load(path: str) -> CrimsonNet needs { std.sys.Fs } {
     if d.len() < expected {
         return CrimsonNet.empty()
     }
-    // Verify magic "CRMN0002"
+    // Accept magic "CRMN0002" (v2) or "CRMN0004" (v4 Dual-Depth with 8*16 deep_val_w)
     if d[0] != 67u8 || d[1] != 82u8 || d[2] != 77u8 || d[3] != 78u8
-        || d[4] != 48u8 || d[5] != 48u8 || d[6] != 48u8 || d[7] != 50u8 {
+        || d[4] != 48u8 || d[5] != 48u8 || d[6] != 48u8 || (d[7] != 50u8 && d[7] != 52u8) {
+        return CrimsonNet.empty()
+    }
+    let is_v4 = d[7] == 52u8
+    if is_v4 && d.len() < expected + NN_OUT_BUCKETS * NN_L2 * 2u64 {
         return CrimsonNet.empty()
     }
 
@@ -158,6 +164,18 @@ pub fn CrimsonNet.load(path: str) -> CrimsonNet needs { std.sys.Fs } {
         pos += 2u64
     }
 
+    let deep_val_w = Vec.with_capacity<i16>(NN_OUT_BUCKETS * NN_L2)
+    if is_v4 {
+        for _ in 0..(NN_OUT_BUCKETS * NN_L2) {
+            deep_val_w.push(read_i16_le(d, pos))
+            pos += 2u64
+        }
+    } else {
+        for _ in 0..(NN_OUT_BUCKETS * NN_L2) {
+            deep_val_w.push(0i16)
+        }
+    }
+
     let vol_w = Vec.with_capacity<i16>(NN_L2)
     for _ in 0..NN_L2 {
         vol_w.push(read_i16_le(d, pos))
@@ -198,6 +216,7 @@ pub fn CrimsonNet.load(path: str) -> CrimsonNet needs { std.sys.Fs } {
         l1_w,
         l1_b,
         tension_l2_w,
+        deep_val_w,
         vol_w,
         vol_b,
         pol_from_w,
@@ -986,16 +1005,21 @@ pub fn nnue_evaluate(
     let z2: [i32; 16] = [0i32; 16]
     let online_adj: i32 = 0i32
     let acc_f: f32 = 0.0f32
+    let dvw = net.deep_val_w.view_of()
+    let dv_base = out_bucket * NN_L2
+    let deep_sum: i32 = 0i32
     for j in 0..16u64 {
         let v = z2_pre[j] >> 7i32
         let c = if v <= 0i32 { 0i32 } else if v >= 127i32 { 127i32 } else { v }
         z2[j] = c
+        deep_sum += c * dvw[dv_base + j].to_i32()
         let zf = c.to_f32() * (1.0f32 / 127.5f32)
         z2_out[j] = zf
         if flags.use_online_adapt {
             acc_f += online_w[j] * zf
         }
     }
+    let deep_cp = (deep_sum * 400i32) / 32640i32
     if flags.use_online_adapt {
         online_adj = std.num.clamp<i32>(acc_f.to_i32(), -120i32, 120i32)
     }
@@ -1011,7 +1035,7 @@ pub fn nnue_evaluate(
     }
 
     EvalOutput {
-        score: std.num.clamp<i32>(raw_cp + online_adj, -SCORE_MATE_IN_MAX + 200i32, SCORE_MATE_IN_MAX - 200i32),
+        score: std.num.clamp<i32>(raw_cp + deep_cp + online_adj, -SCORE_MATE_IN_MAX + 200i32, SCORE_MATE_IN_MAX - 200i32),
         volatility: vol_cp,
     }
 }
@@ -1070,6 +1094,7 @@ test "incremental accumulator matches full refresh bit-for-bit" {
         l1_w: Vec.filled<i8>(NN_L2 * NN_L1_DEEP, 0i8),
         l1_b: Vec.filled<i32>(NN_L2, 0i32),
         tension_l2_w: Vec.filled<i16>(NN_TENSION_IN * NN_L2, 0i16),
+        deep_val_w: Vec.filled<i16>(NN_OUT_BUCKETS * NN_L2, 0i16),
         vol_w: Vec.filled<i16>(NN_L2, 0i16),
         vol_b: 0i32,
         pol_from_w: Vec.filled<i8>(NN_L2 * 64u64, 0i8),
