@@ -980,7 +980,7 @@ fn wide_screlu_cross_madd(
 
 @inline(always)
 @overflow(wrap)
-fn l1_matvec_16_deep(act_stm: [u8], w: [i8], bias: [i32], mut out: [i32; 16]) {
+fn l1_matvec_16_deep(act_stm: [i8], w: [i8], bias: [i32], mut out: [i32; 16]) {
     let j: u64 = 0u64
     while j < 16u64 {
         let acc0 = std.simd.i32x8.splat(0i32)
@@ -1001,32 +1001,32 @@ fn l1_matvec_16_deep(act_stm: [u8], w: [i8], bias: [i32], mut out: [i32; 16]) {
         let r7 = (j + 7u64) * NN_L1_DEEP
         let o: u64 = 0u64
         while o < NN_L1_DEEP {
-            let a = std.simd.u8x32.load_slice(act_stm, o)
-            acc0 = std.simd.u8x32.usdot(acc0, a, std.simd.i8x32.load_slice(w, r0 + o))
-            acc1 = std.simd.u8x32.usdot(acc1, a, std.simd.i8x32.load_slice(w, r1 + o))
-            acc2 = std.simd.u8x32.usdot(acc2, a, std.simd.i8x32.load_slice(w, r2 + o))
-            acc3 = std.simd.u8x32.usdot(acc3, a, std.simd.i8x32.load_slice(w, r3 + o))
-            acc4 = std.simd.u8x32.usdot(acc4, a, std.simd.i8x32.load_slice(w, r4 + o))
-            acc5 = std.simd.u8x32.usdot(acc5, a, std.simd.i8x32.load_slice(w, r5 + o))
-            acc6 = std.simd.u8x32.usdot(acc6, a, std.simd.i8x32.load_slice(w, r6 + o))
-            acc7 = std.simd.u8x32.usdot(acc7, a, std.simd.i8x32.load_slice(w, r7 + o))
+            let a = std.simd.i8x32.load_slice(act_stm, o)
+            acc0 = std.simd.i8x32.sdot(acc0, a, std.simd.i8x32.load_slice(w, r0 + o))
+            acc1 = std.simd.i8x32.sdot(acc1, a, std.simd.i8x32.load_slice(w, r1 + o))
+            acc2 = std.simd.i8x32.sdot(acc2, a, std.simd.i8x32.load_slice(w, r2 + o))
+            acc3 = std.simd.i8x32.sdot(acc3, a, std.simd.i8x32.load_slice(w, r3 + o))
+            acc4 = std.simd.i8x32.sdot(acc4, a, std.simd.i8x32.load_slice(w, r4 + o))
+            acc5 = std.simd.i8x32.sdot(acc5, a, std.simd.i8x32.load_slice(w, r5 + o))
+            acc6 = std.simd.i8x32.sdot(acc6, a, std.simd.i8x32.load_slice(w, r6 + o))
+            acc7 = std.simd.i8x32.sdot(acc7, a, std.simd.i8x32.load_slice(w, r7 + o))
             o += 32u64
         }
-        out[j] = bias[j] + std.simd.i32x8.reduce_add(acc0)
-        out[j + 1u64] = bias[j + 1u64] + std.simd.i32x8.reduce_add(acc1)
-        out[j + 2u64] = bias[j + 2u64] + std.simd.i32x8.reduce_add(acc2)
-        out[j + 3u64] = bias[j + 3u64] + std.simd.i32x8.reduce_add(acc3)
-        out[j + 4u64] = bias[j + 4u64] + std.simd.i32x8.reduce_add(acc4)
-        out[j + 5u64] = bias[j + 5u64] + std.simd.i32x8.reduce_add(acc5)
-        out[j + 6u64] = bias[j + 6u64] + std.simd.i32x8.reduce_add(acc6)
-        out[j + 7u64] = bias[j + 7u64] + std.simd.i32x8.reduce_add(acc7)
+        out[j] = (bias[j] >> 1i32) + std.simd.i32x8.reduce_add(acc0)
+        out[j + 1u64] = (bias[j + 1u64] >> 1i32) + std.simd.i32x8.reduce_add(acc1)
+        out[j + 2u64] = (bias[j + 2u64] >> 1i32) + std.simd.i32x8.reduce_add(acc2)
+        out[j + 3u64] = (bias[j + 3u64] >> 1i32) + std.simd.i32x8.reduce_add(acc3)
+        out[j + 4u64] = (bias[j + 4u64] >> 1i32) + std.simd.i32x8.reduce_add(acc4)
+        out[j + 5u64] = (bias[j + 5u64] >> 1i32) + std.simd.i32x8.reduce_add(acc5)
+        out[j + 6u64] = (bias[j + 6u64] >> 1i32) + std.simd.i32x8.reduce_add(acc6)
+        out[j + 7u64] = (bias[j + 7u64] >> 1i32) + std.simd.i32x8.reduce_add(acc7)
         j += 8u64
     }
 }
 
 @inline(always)
 @overflow(wrap)
-fn l1_matvec_32_v5(act_both: [u8], w: [i8], bias: [i32], mut out: [i32; 32]) {
+fn l1_matvec_32_v5(act_both: [i8], w: [i8], bias: [i32], mut out: [i32; 32]) {
     let j: u64 = 0u64
     while j < 32u64 {
         let acc0 = std.simd.i32x8.splat(0i32)
@@ -1047,40 +1047,40 @@ fn l1_matvec_32_v5(act_both: [u8], w: [i8], bias: [i32], mut out: [i32; 32]) {
         let r7 = (j + 7u64) * NN_V5_L1_IN
         let o: u64 = 0u64
         while o < NN_V5_L1_IN {
-            let a = std.simd.u8x32.load_slice(act_both, o)
-            acc0 = std.simd.u8x32.usdot(acc0, a, std.simd.i8x32.load_slice(w, r0 + o))
-            acc1 = std.simd.u8x32.usdot(acc1, a, std.simd.i8x32.load_slice(w, r1 + o))
-            acc2 = std.simd.u8x32.usdot(acc2, a, std.simd.i8x32.load_slice(w, r2 + o))
-            acc3 = std.simd.u8x32.usdot(acc3, a, std.simd.i8x32.load_slice(w, r3 + o))
-            acc4 = std.simd.u8x32.usdot(acc4, a, std.simd.i8x32.load_slice(w, r4 + o))
-            acc5 = std.simd.u8x32.usdot(acc5, a, std.simd.i8x32.load_slice(w, r5 + o))
-            acc6 = std.simd.u8x32.usdot(acc6, a, std.simd.i8x32.load_slice(w, r6 + o))
-            acc7 = std.simd.u8x32.usdot(acc7, a, std.simd.i8x32.load_slice(w, r7 + o))
+            let a = std.simd.i8x32.load_slice(act_both, o)
+            acc0 = std.simd.i8x32.sdot(acc0, a, std.simd.i8x32.load_slice(w, r0 + o))
+            acc1 = std.simd.i8x32.sdot(acc1, a, std.simd.i8x32.load_slice(w, r1 + o))
+            acc2 = std.simd.i8x32.sdot(acc2, a, std.simd.i8x32.load_slice(w, r2 + o))
+            acc3 = std.simd.i8x32.sdot(acc3, a, std.simd.i8x32.load_slice(w, r3 + o))
+            acc4 = std.simd.i8x32.sdot(acc4, a, std.simd.i8x32.load_slice(w, r4 + o))
+            acc5 = std.simd.i8x32.sdot(acc5, a, std.simd.i8x32.load_slice(w, r5 + o))
+            acc6 = std.simd.i8x32.sdot(acc6, a, std.simd.i8x32.load_slice(w, r6 + o))
+            acc7 = std.simd.i8x32.sdot(acc7, a, std.simd.i8x32.load_slice(w, r7 + o))
             o += 32u64
         }
-        out[j] = bias[j] + std.simd.i32x8.reduce_add(acc0)
-        out[j + 1u64] = bias[j + 1u64] + std.simd.i32x8.reduce_add(acc1)
-        out[j + 2u64] = bias[j + 2u64] + std.simd.i32x8.reduce_add(acc2)
-        out[j + 3u64] = bias[j + 3u64] + std.simd.i32x8.reduce_add(acc3)
-        out[j + 4u64] = bias[j + 4u64] + std.simd.i32x8.reduce_add(acc4)
-        out[j + 5u64] = bias[j + 5u64] + std.simd.i32x8.reduce_add(acc5)
-        out[j + 6u64] = bias[j + 6u64] + std.simd.i32x8.reduce_add(acc6)
-        out[j + 7u64] = bias[j + 7u64] + std.simd.i32x8.reduce_add(acc7)
+        out[j] = (bias[j] >> 1i32) + std.simd.i32x8.reduce_add(acc0)
+        out[j + 1u64] = (bias[j + 1u64] >> 1i32) + std.simd.i32x8.reduce_add(acc1)
+        out[j + 2u64] = (bias[j + 2u64] >> 1i32) + std.simd.i32x8.reduce_add(acc2)
+        out[j + 3u64] = (bias[j + 3u64] >> 1i32) + std.simd.i32x8.reduce_add(acc3)
+        out[j + 4u64] = (bias[j + 4u64] >> 1i32) + std.simd.i32x8.reduce_add(acc4)
+        out[j + 5u64] = (bias[j + 5u64] >> 1i32) + std.simd.i32x8.reduce_add(acc5)
+        out[j + 6u64] = (bias[j + 6u64] >> 1i32) + std.simd.i32x8.reduce_add(acc6)
+        out[j + 7u64] = (bias[j + 7u64] >> 1i32) + std.simd.i32x8.reduce_add(acc7)
         j += 8u64
     }
 }
 
 @inline(always)
 @overflow(wrap)
-fn l2_matvec_32_v5(z1_sq: [u8], w: [i8], bias: [i32], mut out: [i32; 32]) {
-    let v_in = std.simd.u8x32.load_slice(z1_sq, 0u64)
+fn l2_matvec_32_v5(z1_sq: [i8], w: [i8], bias: [i32], mut out: [i32; 32]) {
+    let v_in = std.simd.i8x32.load_slice(z1_sq, 0u64)
     let vzero = std.simd.i32x8.splat(0i32)
     let j: u64 = 0u64
     while j < 32u64 {
-        let a0 = std.simd.u8x32.usdot(vzero, v_in, std.simd.i8x32.load_slice(w, j * 32u64))
-        let a1 = std.simd.u8x32.usdot(vzero, v_in, std.simd.i8x32.load_slice(w, (j + 1u64) * 32u64))
-        let a2 = std.simd.u8x32.usdot(vzero, v_in, std.simd.i8x32.load_slice(w, (j + 2u64) * 32u64))
-        let a3 = std.simd.u8x32.usdot(vzero, v_in, std.simd.i8x32.load_slice(w, (j + 3u64) * 32u64))
+        let a0 = std.simd.i8x32.sdot(vzero, v_in, std.simd.i8x32.load_slice(w, j * 32u64))
+        let a1 = std.simd.i8x32.sdot(vzero, v_in, std.simd.i8x32.load_slice(w, (j + 1u64) * 32u64))
+        let a2 = std.simd.i8x32.sdot(vzero, v_in, std.simd.i8x32.load_slice(w, (j + 2u64) * 32u64))
+        let a3 = std.simd.i8x32.sdot(vzero, v_in, std.simd.i8x32.load_slice(w, (j + 3u64) * 32u64))
         out[j] = bias[j] + std.simd.i32x8.reduce_add(a0)
         out[j + 1u64] = bias[j + 1u64] + std.simd.i32x8.reduce_add(a1)
         out[j + 2u64] = bias[j + 2u64] + std.simd.i32x8.reduce_add(a2)
@@ -1145,7 +1145,7 @@ pub fn nnue_evaluate(
 
     // 3a. CrimsonNet v5: Asymmetric Dual-Depth + Dual-Perspective 2-Layer SCReLU Deep Residual Trunk!
     if net.version == 5u32 {
-        let act_both: [u8; 512] = [0u8; 512]
+        let act_both: [i8; 512] = [0i8; 512]
         let vzero = std.simd.i16x16.splat(0i16)
         let v255 = std.simd.i16x16.splat(255i16)
         let idx: u64 = 0u64
@@ -1155,8 +1155,8 @@ pub fn nnue_evaluate(
             let sa = std.simd.i16x16.to_array(vs)
             let na = std.simd.i16x16.to_array(vn)
             for k in 0..16u64 {
-                act_both[idx + k] = sa[k].to_u8()
-                act_both[NN_HALF + idx + k] = na[k].to_u8()
+                act_both[idx + k] = (sa[k] >> 1i16).to_i8()
+                act_both[NN_HALF + idx + k] = (na[k] >> 1i16).to_i8()
             }
             idx += 16u64
         }
@@ -1183,20 +1183,20 @@ pub fn nnue_evaluate(
             let ta0 = std.simd.i16x16.to_array(tsum0)
             let ta1 = std.simd.i16x16.to_array(tsum1)
             for j in 0..16u64 {
-                z1_pre[j] += ta0[j].to_i32() << 6i32
-                z1_pre[16u64 + j] += ta1[j].to_i32() << 6i32
+                z1_pre[j] += ta0[j].to_i32() << 5i32
+                z1_pre[16u64 + j] += ta1[j].to_i32() << 5i32
             }
         }
 
         // Layer 1 SCReLU activation: c1 in [0, 127], z1_sq = (c1 * c1 + 63) / 127 in [0, 127]
-        let z1_sq: [u8; 32] = [0u8; 32]
+        let z1_sq: [i8; 32] = [0i8; 32]
         for j in 0..32u64 {
-            let v = (z1_pre[j] + 64i32) >> 7i32
+            let v = (z1_pre[j] + 32i32) >> 6i32
             let c1 = if v <= 0i32 { 0i32 } else if v >= 127i32 { 127i32 } else { v }
-            z1_sq[j] = ((c1 * c1 + 63i32) / 127i32).to_u8()
+            z1_sq[j] = ((c1 * c1 + 63i32) / 127i32).to_i8()
         }
 
-        // Layer 2: 32 -> 32 in 32 single-instruction u8x32.usdot ops (~4ns!)
+        // Layer 2: 32 -> 32 in 32 single-instruction i8x32.sdot ops!
         let z2_pre: [i32; 32] = [0i32; 32]
         l2_matvec_32_v5(z1_sq, net.l2_w.view_of(), net.l2_b.view_of(), mut z2_pre)
 
@@ -1241,7 +1241,7 @@ pub fn nnue_evaluate(
     }
 
     // 3b. CrimsonNet v2/v4 Main-search Auxiliary L2 (16 neurons): spatial stm[0..256] + Tension
-    let act_stm: [u8; 256] = [0u8; 256]
+    let act_stm: [i8; 256] = [0i8; 256]
     let vzero = std.simd.i16x16.splat(0i16)
     let v255 = std.simd.i16x16.splat(255i16)
     let idx: u64 = 0u64
@@ -1249,7 +1249,7 @@ pub fn nnue_evaluate(
         let vs = std.simd.i16x16.min(std.simd.i16x16.max(std.simd.i16x16.load_slice(stm, idx), vzero), v255)
         let sa = std.simd.i16x16.to_array(vs)
         for k in 0..16u64 {
-            act_stm[idx + k] = sa[k].to_u8()
+            act_stm[idx + k] = (sa[k] >> 1i16).to_i8()
         }
         idx += 16u64
     }
@@ -1270,7 +1270,7 @@ pub fn nnue_evaluate(
         }
         let ta = std.simd.i16x16.to_array(tsum)
         for j in 0..16u64 {
-            z2_pre[j] += ta[j].to_i32() << 6i32
+            z2_pre[j] += ta[j].to_i32() << 5i32
         }
     }
 
@@ -1281,7 +1281,7 @@ pub fn nnue_evaluate(
     let dv_base = out_bucket * NN_L2
     let deep_sum: i32 = 0i32
     for j in 0..16u64 {
-        let v = z2_pre[j] >> 7i32
+        let v = (z2_pre[j] + 32i32) >> 6i32
         let c = if v <= 0i32 { 0i32 } else if v >= 127i32 { 127i32 } else { v }
         z2[j] = c
         deep_sum += c * dvw[dv_base + j].to_i32()
