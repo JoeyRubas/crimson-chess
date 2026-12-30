@@ -116,9 +116,9 @@ pub struct SearchWorker {
     // Precomputed LMR table [depth * 64 + move_idx]
     pub lmr_table: Vec<i32>,
 
-    // Insight #3: Online Search-Tree Residual Adaptation (16-dim fast weights + saved L2 activations)
-    pub online_w: [f32; 16],
-    pub latent_stack: Vec<f32>,       // MAX_PLY * 16
+    // Insight #3: Perspective-split Online Search-Tree Residual Adaptation (2 sides * up to 32-dim fast weights)
+    pub online_w: Vec<f32>,           // 2 * NN_MAX_LATENT (64)
+    pub latent_stack: Vec<f32>,       // MAX_PLY * NN_MAX_LATENT
     pub latent_valid: [bool; 128],
 
     // Insight #4: Per-ply factorized policy logits (from/to square heatmaps + legal-quiet mean)
@@ -173,8 +173,8 @@ pub fn SearchWorker.new(thread_id: u64, flags: InsightFlags) -> SearchWorker {
         cont_corr: Vec.filled<i32>(1536u64, 0i32),
         root_nodes: [0u64; 4096],
         lmr_table,
-        online_w: [0.0f32; 16],
-        latent_stack: Vec.filled<f32>(MAX_PLY * 16u64, 0.0f32),
+        online_w: Vec.filled<f32>(2u64 * NN_MAX_LATENT, 0.0f32),
+        latent_stack: Vec.filled<f32>(MAX_PLY * NN_MAX_LATENT, 0.0f32),
         latent_valid: [false; 128],
         policy_from: Vec.filled<i16>(MAX_PLY * 64u64, 0i16),
         policy_to: Vec.filled<i16>(MAX_PLY * 64u64, 0i16),
@@ -196,11 +196,11 @@ pub fn SearchWorker.clear_heuristics(mut w: SearchWorker) {
     for i in 0..32768u64 { w.minor_corr[i] = 0i32 }
     for i in 0..32768u64 { w.major_corr[i] = 0i32 }
     for i in 0..1536u64 { w.cont_corr[i] = 0i32 }
-    for i in 0..16u64 { w.online_w[i] = 0.0f32 }
+    for i in 0..(2u64 * NN_MAX_LATENT) { w.online_w[i] = 0.0f32 }
 }
 
 pub fn SearchWorker.decay_online_weights(mut w: SearchWorker) {
-    for i in 0..16u64 {
+    for i in 0..(2u64 * NN_MAX_LATENT) {
         w.online_w[i] = w.online_w[i] * 0.25f32
     }
 }
@@ -211,7 +211,8 @@ fn eval_pos(mut w: SearchWorker, b: Board, ply: u64, att: AttackTables, net: Cri
     if net.loaded {
         acc_ensure(mut w.acc, net, b, ply)
         let a_off = ply * NN_FT_OUT
-        let z_off = ply * 16u64
+        let z_off = ply * NN_MAX_LATENT
+        let o_off = b.side.to_u64() * NN_MAX_LATENT
         let out = nnue_evaluate(
             net,
             w.acc.white.view_of()[a_off..(a_off + NN_FT_OUT)],
@@ -219,8 +220,8 @@ fn eval_pos(mut w: SearchWorker, b: Board, ply: u64, att: AttackTables, net: Cri
             b,
             att,
             w.flags,
-            w.online_w,
-            mut w.latent_stack.slice_mut(z_off, z_off + 16u64),
+            w.online_w.view_of()[o_off..(o_off + NN_MAX_LATENT)],
+            mut w.latent_stack.slice_mut(z_off, z_off + NN_MAX_LATENT),
             need_aux,
         )
         w.latent_valid[ply] = need_aux
@@ -231,25 +232,26 @@ fn eval_pos(mut w: SearchWorker, b: Board, ply: u64, att: AttackTables, net: Cri
     }
 }
 
-// Insight #3: Bounded NLMS online ridge update on search-tree fast weights
+// Insight #3: Perspective-split Bounded NLMS online ridge update on search-tree fast weights
 @inline(always)
-fn update_online_adapt(mut w: SearchWorker, ply: u64, err_cp: i32, depth: i32) {
+fn update_online_adapt(mut w: SearchWorker, side: u8, l2_dim: u64, ply: u64, err_cp: i32, depth: i32) {
     if !w.flags.use_online_adapt || !w.latent_valid[ply] || depth < 4i32 {
         return
     }
-    let z_off = ply * 16u64
+    let z_off = ply * NN_MAX_LATENT
+    let o_off = side.to_u64() * NN_MAX_LATENT
     let norm2: f32 = 1.0f32
-    for j in 0..16u64 {
+    for j in 0..l2_dim {
         let z = w.latent_stack[z_off + j]
         norm2 += z * z
     }
     let clamped_err = std.num.clamp<i32>(err_cp, -200i32, 200i32).to_f32()
     let d_w = std.num.min<i32>(depth, 10i32).to_f32()
     let lr = (0.015f32 * d_w) / norm2
-    for j in 0..16u64 {
+    for j in 0..l2_dim {
         let z = w.latent_stack[z_off + j]
-        let nw = w.online_w[j] * 0.996f32 + lr * clamped_err * z
-        w.online_w[j] = if nw > 35.0f32 { 35.0f32 } else if nw < -35.0f32 { -35.0f32 } else { nw }
+        let nw = w.online_w[o_off + j] * 0.996f32 + lr * clamped_err * z
+        w.online_w[o_off + j] = if nw > 35.0f32 { 35.0f32 } else if nw < -35.0f32 { -35.0f32 } else { nw }
     }
 }
 
@@ -859,11 +861,11 @@ fn alphabeta(
 
     // Insight #4: Compute Factorized Bilinear Policy Head once at interior nodes (depth >= 4)
     if net.loaded && w.flags.use_policy_head && w.latent_valid[ply] && depth >= 4i32 && !in_chk {
-        let z_off = ply * 16u64
+        let z_off = ply * NN_MAX_LATENT
         let p_off = ply * 64u64
         nnue_compute_policy(
             net,
-            w.latent_stack.view_of()[z_off..(z_off + 16u64)],
+            w.latent_stack.view_of()[z_off..(z_off + NN_MAX_LATENT)],
             mut w.policy_from.slice_mut(p_off, p_off + 64u64),
             mut w.policy_to.slice_mut(p_off, p_off + 64u64),
         )
@@ -1094,8 +1096,8 @@ fn alphabeta(
                 if raw_eval != SCORE_NONE && best_score > -SCORE_MATE_IN_MAX && best_score < SCORE_MATE_IN_MAX {
                     let diff = best_score - raw_eval
                     update_correction(mut w, b, ply, diff, depth)
-                    // Insight #3: Online Search-Tree Residual Adaptation!
-                    update_online_adapt(mut w, ply, diff, depth)
+                    // Insight #3: Perspective-Split Online Search-Tree Residual Adaptation!
+                    update_online_adapt(mut w, b.side, net.l2_dim, ply, diff, depth)
                 }
             }
         }

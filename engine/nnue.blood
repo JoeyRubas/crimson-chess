@@ -13,8 +13,12 @@ pub const NN_FT_IN: u64 = 6144u64        // 8 king buckets * 12 pieces * 64 squa
 pub const NN_FT_OUT: u64 = 512u64        // 256 self-SCReLU + 256 cross-bilinear
 pub const NN_HALF: u64 = 256u64
 pub const NN_L1_IN: u64 = 768u64         // 256 stm^2 + 256 ntm^2 + 256 (stm * ntm)
-pub const NN_L1_DEEP: u64 = 256u64       // 256 spatial stm -> L2 (main search aux heads)
-pub const NN_L2: u64 = 16u64
+pub const NN_L1_DEEP: u64 = 256u64       // v4: 256 spatial stm -> L2 (16)
+pub const NN_L2: u64 = 16u64             // v4 latent width
+pub const NN_V5_L1_IN: u64 = 512u64      // v5: 256 stm + 256 ntm -> L1 (32)
+pub const NN_V5_L1: u64 = 32u64          // v5 hidden layer 1 (SCReLU)
+pub const NN_V5_L2: u64 = 32u64          // v5 hidden layer 2 (CReLU)
+pub const NN_MAX_LATENT: u64 = 32u64     // max latent width for SearchWorker stacks
 pub const NN_TENSION_IN: u64 = 96u64     // 48 us + 48 them tactical tension bits
 pub const NN_OUT_BUCKETS: u64 = 8u64
 
@@ -31,26 +35,32 @@ pub const KING_BUCKET: [u64; 64] = [
 
 pub struct CrimsonNet {
     pub loaded: bool,
+    pub version: u32,            // 2 = v2, 4 = v4 Dual-Depth (16), 5 = v5 Dual-Perspective 2-Layer (32->32)
+    pub l2_dim: u64,             // 16 for v2/v4, 32 for v5
     pub ft_w: Vec<i16>,          // 6144 * 512 (QA=255)
     pub ft_b: Vec<i16>,          // 512 (QA=255)
-    pub out_w: Vec<i16>,         // 8 * 768 (QB=64, |w|<=127 for overflow-free i16x8.madd!)
+    pub out_w: Vec<i16>,         // 8 * 768 (QB=64, |w|<=127 for overflow-free i16x16.madd!)
     pub out_b: Vec<i32>,         // 8 (scaled by 255*64 = 16320)
-    pub tension_val_w: Vec<i16>, // 8 * 96 (direct tactical tension value, scaled by 16320/64 = 255 -> << 6)
-    pub l1_w: Vec<i8>,           // 16 * 256 (QW=64, main-search aux L2)
-    pub l1_b: Vec<i32>,          // 16 (scaled by 16320)
-    pub tension_l2_w: Vec<i16>,  // 96 * 16 (scaled by 255 -> << 6)
-    pub deep_val_w: Vec<i16>,    // 8 * 16 (Asymmetric Dual-Depth main-search residual, scaled by 256)
-    pub vol_w: Vec<i16>,         // 16 (scaled by 256)
-    pub vol_b: i32,              // scaled by 32640
-    pub pol_from_w: Vec<i8>,     // 16 * 64 (scale 16)
+    pub tension_val_w: Vec<i16>, // 8 * 96 (direct tactical tension value, scaled by 255 -> << 6)
+    pub l1_w: Vec<i8>,           // v4: 16*256 | v5: 32*512 (QW=64)
+    pub l1_b: Vec<i32>,          // v4: 16 | v5: 32 (scaled by 16320)
+    pub tension_l2_w: Vec<i16>,  // v4: 96*16 | v5: 96*32 (scaled by 255 -> << 6)
+    pub l2_w: Vec<i8>,           // v5 only: 32*32 (QW=64)
+    pub l2_b: Vec<i32>,          // v5 only: 32 (scaled by 127*64 = 8128)
+    pub deep_val_w: Vec<i16>,    // v4: 8*16 | v5: 8*64 ([z1_sq(32), z2(32)], scaled by 256)
+    pub vol_w: Vec<i16>,         // l2_dim (scaled by 256)
+    pub vol_b: i32,              // scaled by 32640 (v4) or 32512 (v5)
+    pub pol_from_w: Vec<i8>,     // l2_dim * 64 (scale 16)
     pub pol_from_b: Vec<i16>,    // 64 (scale 16)
-    pub pol_to_w: Vec<i8>,       // 16 * 64 (scale 16)
+    pub pol_to_w: Vec<i8>,       // l2_dim * 64 (scale 16)
     pub pol_to_b: Vec<i16>,      // 64 (scale 16)
 }
 
 pub fn CrimsonNet.empty() -> CrimsonNet {
     CrimsonNet {
         loaded: false,
+        version: 0u32,
+        l2_dim: NN_L2,
         ft_w: Vec.new<i16>(),
         ft_b: Vec.new<i16>(),
         out_w: Vec.new<i16>(),
@@ -59,6 +69,8 @@ pub fn CrimsonNet.empty() -> CrimsonNet {
         l1_w: Vec.new<i8>(),
         l1_b: Vec.new<i32>(),
         tension_l2_w: Vec.new<i16>(),
+        l2_w: Vec.new<i8>(),
+        l2_b: Vec.new<i32>(),
         deep_val_w: Vec.new<i16>(),
         vol_w: Vec.new<i16>(),
         vol_b: 0i32,
@@ -88,29 +100,40 @@ fn read_i32_le(data: [u8], pos: u64) -> i32 {
 pub fn CrimsonNet.load(path: str) -> CrimsonNet needs { std.sys.Fs } {
     let raw = std.sys.Fs.read(path) catch { _ => return CrimsonNet.empty() }
     let d: [u8] = raw.view_of()
+    if d.len() < 32u64 {
+        return CrimsonNet.empty()
+    }
+    // Accept magic "CRMN0002" (v2), "CRMN0004" (v4 Dual-Depth 16), or "CRMN0005" (v5 Dual-Perspective 32->32)
+    if d[0] != 67u8 || d[1] != 82u8 || d[2] != 77u8 || d[3] != 78u8
+        || d[4] != 48u8 || d[5] != 48u8 || d[6] != 48u8
+        || (d[7] != 50u8 && d[7] != 52u8 && d[7] != 53u8) {
+        return CrimsonNet.empty()
+    }
+    let version: u32 = if d[7] == 53u8 { 5u32 } else if d[7] == 52u8 { 4u32 } else { 2u32 }
+    let is_v5 = version == 5u32
+    let is_v4 = version == 4u32
+    let l1_in = if is_v5 { NN_V5_L1_IN } else { NN_L1_DEEP }
+    let l1_out = if is_v5 { NN_V5_L1 } else { NN_L2 }
+    let l2_dim = if is_v5 { NN_V5_L2 } else { NN_L2 }
+    let deep_w_cnt = if is_v5 { NN_OUT_BUCKETS * (NN_V5_L1 + NN_V5_L2) } else if is_v4 { NN_OUT_BUCKETS * NN_L2 } else { 0u64 }
+    let l2_bytes = if is_v5 { NN_V5_L2 * NN_V5_L1 + NN_V5_L2 * 4u64 } else { 0u64 }
+
     let expected: u64 = 32u64
         + NN_FT_IN * NN_FT_OUT * 2u64
         + NN_FT_OUT * 2u64
         + NN_OUT_BUCKETS * NN_L1_IN * 2u64
         + NN_OUT_BUCKETS * 4u64
         + NN_OUT_BUCKETS * NN_TENSION_IN * 2u64
-        + NN_L2 * NN_L1_DEEP
-        + NN_L2 * 4u64
-        + NN_TENSION_IN * NN_L2 * 2u64
-        + NN_L2 * 2u64 + 4u64
-        + NN_L2 * 64u64 + 64u64 * 2u64
-        + NN_L2 * 64u64 + 64u64 * 2u64
+        + l1_out * l1_in
+        + l1_out * 4u64
+        + NN_TENSION_IN * l1_out * 2u64
+        + l2_bytes
+        + deep_w_cnt * 2u64
+        + l2_dim * 2u64 + 4u64
+        + l2_dim * 64u64 + 64u64 * 2u64
+        + l2_dim * 64u64 + 64u64 * 2u64
 
     if d.len() < expected {
-        return CrimsonNet.empty()
-    }
-    // Accept magic "CRMN0002" (v2) or "CRMN0004" (v4 Dual-Depth with 8*16 deep_val_w)
-    if d[0] != 67u8 || d[1] != 82u8 || d[2] != 77u8 || d[3] != 78u8
-        || d[4] != 48u8 || d[5] != 48u8 || d[6] != 48u8 || (d[7] != 50u8 && d[7] != 52u8) {
-        return CrimsonNet.empty()
-    }
-    let is_v4 = d[7] == 52u8
-    if is_v4 && d.len() < expected + NN_OUT_BUCKETS * NN_L2 * 2u64 {
         return CrimsonNet.empty()
     }
 
@@ -146,46 +169,60 @@ pub fn CrimsonNet.load(path: str) -> CrimsonNet needs { std.sys.Fs } {
         pos += 2u64
     }
 
-    let l1_w = Vec.with_capacity<i8>(NN_L2 * NN_L1_DEEP)
-    for _ in 0..(NN_L2 * NN_L1_DEEP) {
+    let l1_w = Vec.with_capacity<i8>(l1_out * l1_in)
+    for _ in 0..(l1_out * l1_in) {
         l1_w.push(d[pos].to_i8())
         pos += 1u64
     }
 
-    let l1_b = Vec.with_capacity<i32>(NN_L2)
-    for _ in 0..NN_L2 {
+    let l1_b = Vec.with_capacity<i32>(l1_out)
+    for _ in 0..l1_out {
         l1_b.push(read_i32_le(d, pos))
         pos += 4u64
     }
 
-    let tension_l2_w = Vec.with_capacity<i16>(NN_TENSION_IN * NN_L2)
-    for _ in 0..(NN_TENSION_IN * NN_L2) {
+    let tension_l2_w = Vec.with_capacity<i16>(NN_TENSION_IN * l1_out)
+    for _ in 0..(NN_TENSION_IN * l1_out) {
         tension_l2_w.push(read_i16_le(d, pos))
         pos += 2u64
     }
 
-    let deep_val_w = Vec.with_capacity<i16>(NN_OUT_BUCKETS * NN_L2)
-    if is_v4 {
-        for _ in 0..(NN_OUT_BUCKETS * NN_L2) {
+    let l2_w = Vec.with_capacity<i8>(if is_v5 { NN_V5_L2 * NN_V5_L1 } else { 0u64 })
+    let l2_b = Vec.with_capacity<i32>(if is_v5 { NN_V5_L2 } else { 0u64 })
+    if is_v5 {
+        for _ in 0..(NN_V5_L2 * NN_V5_L1) {
+            l2_w.push(d[pos].to_i8())
+            pos += 1u64
+        }
+        for _ in 0..NN_V5_L2 {
+            l2_b.push(read_i32_le(d, pos))
+            pos += 4u64
+        }
+    }
+
+    let dv_alloc = if is_v5 { NN_OUT_BUCKETS * (NN_V5_L1 + NN_V5_L2) } else { NN_OUT_BUCKETS * NN_L2 }
+    let deep_val_w = Vec.with_capacity<i16>(dv_alloc)
+    if is_v4 || is_v5 {
+        for _ in 0..dv_alloc {
             deep_val_w.push(read_i16_le(d, pos))
             pos += 2u64
         }
     } else {
-        for _ in 0..(NN_OUT_BUCKETS * NN_L2) {
+        for _ in 0..dv_alloc {
             deep_val_w.push(0i16)
         }
     }
 
-    let vol_w = Vec.with_capacity<i16>(NN_L2)
-    for _ in 0..NN_L2 {
+    let vol_w = Vec.with_capacity<i16>(l2_dim)
+    for _ in 0..l2_dim {
         vol_w.push(read_i16_le(d, pos))
         pos += 2u64
     }
     let vol_b = read_i32_le(d, pos)
     pos += 4u64
 
-    let pol_from_w = Vec.with_capacity<i8>(NN_L2 * 64u64)
-    for _ in 0..(NN_L2 * 64u64) {
+    let pol_from_w = Vec.with_capacity<i8>(l2_dim * 64u64)
+    for _ in 0..(l2_dim * 64u64) {
         pol_from_w.push(d[pos].to_i8())
         pos += 1u64
     }
@@ -195,8 +232,8 @@ pub fn CrimsonNet.load(path: str) -> CrimsonNet needs { std.sys.Fs } {
         pos += 2u64
     }
 
-    let pol_to_w = Vec.with_capacity<i8>(NN_L2 * 64u64)
-    for _ in 0..(NN_L2 * 64u64) {
+    let pol_to_w = Vec.with_capacity<i8>(l2_dim * 64u64)
+    for _ in 0..(l2_dim * 64u64) {
         pol_to_w.push(d[pos].to_i8())
         pos += 1u64
     }
@@ -208,6 +245,8 @@ pub fn CrimsonNet.load(path: str) -> CrimsonNet needs { std.sys.Fs } {
 
     CrimsonNet {
         loaded: true,
+        version,
+        l2_dim,
         ft_w,
         ft_b,
         out_w,
@@ -216,6 +255,8 @@ pub fn CrimsonNet.load(path: str) -> CrimsonNet needs { std.sys.Fs } {
         l1_w,
         l1_b,
         tension_l2_w,
+        l2_w,
+        l2_b,
         deep_val_w,
         vol_w,
         vol_b,
@@ -983,6 +1024,71 @@ fn l1_matvec_16_deep(act_stm: [u8], w: [i8], bias: [i32], mut out: [i32; 16]) {
     }
 }
 
+@inline(always)
+@overflow(wrap)
+fn l1_matvec_32_v5(act_both: [u8], w: [i8], bias: [i32], mut out: [i32; 32]) {
+    let j: u64 = 0u64
+    while j < 32u64 {
+        let acc0 = std.simd.i32x8.splat(0i32)
+        let acc1 = std.simd.i32x8.splat(0i32)
+        let acc2 = std.simd.i32x8.splat(0i32)
+        let acc3 = std.simd.i32x8.splat(0i32)
+        let acc4 = std.simd.i32x8.splat(0i32)
+        let acc5 = std.simd.i32x8.splat(0i32)
+        let acc6 = std.simd.i32x8.splat(0i32)
+        let acc7 = std.simd.i32x8.splat(0i32)
+        let r0 = j * NN_V5_L1_IN
+        let r1 = (j + 1u64) * NN_V5_L1_IN
+        let r2 = (j + 2u64) * NN_V5_L1_IN
+        let r3 = (j + 3u64) * NN_V5_L1_IN
+        let r4 = (j + 4u64) * NN_V5_L1_IN
+        let r5 = (j + 5u64) * NN_V5_L1_IN
+        let r6 = (j + 6u64) * NN_V5_L1_IN
+        let r7 = (j + 7u64) * NN_V5_L1_IN
+        let o: u64 = 0u64
+        while o < NN_V5_L1_IN {
+            let a = std.simd.u8x32.load_slice(act_both, o)
+            acc0 = std.simd.u8x32.usdot(acc0, a, std.simd.i8x32.load_slice(w, r0 + o))
+            acc1 = std.simd.u8x32.usdot(acc1, a, std.simd.i8x32.load_slice(w, r1 + o))
+            acc2 = std.simd.u8x32.usdot(acc2, a, std.simd.i8x32.load_slice(w, r2 + o))
+            acc3 = std.simd.u8x32.usdot(acc3, a, std.simd.i8x32.load_slice(w, r3 + o))
+            acc4 = std.simd.u8x32.usdot(acc4, a, std.simd.i8x32.load_slice(w, r4 + o))
+            acc5 = std.simd.u8x32.usdot(acc5, a, std.simd.i8x32.load_slice(w, r5 + o))
+            acc6 = std.simd.u8x32.usdot(acc6, a, std.simd.i8x32.load_slice(w, r6 + o))
+            acc7 = std.simd.u8x32.usdot(acc7, a, std.simd.i8x32.load_slice(w, r7 + o))
+            o += 32u64
+        }
+        out[j] = bias[j] + std.simd.i32x8.reduce_add(acc0)
+        out[j + 1u64] = bias[j + 1u64] + std.simd.i32x8.reduce_add(acc1)
+        out[j + 2u64] = bias[j + 2u64] + std.simd.i32x8.reduce_add(acc2)
+        out[j + 3u64] = bias[j + 3u64] + std.simd.i32x8.reduce_add(acc3)
+        out[j + 4u64] = bias[j + 4u64] + std.simd.i32x8.reduce_add(acc4)
+        out[j + 5u64] = bias[j + 5u64] + std.simd.i32x8.reduce_add(acc5)
+        out[j + 6u64] = bias[j + 6u64] + std.simd.i32x8.reduce_add(acc6)
+        out[j + 7u64] = bias[j + 7u64] + std.simd.i32x8.reduce_add(acc7)
+        j += 8u64
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+fn l2_matvec_32_v5(z1_sq: [u8], w: [i8], bias: [i32], mut out: [i32; 32]) {
+    let v_in = std.simd.u8x32.load_slice(z1_sq, 0u64)
+    let vzero = std.simd.i32x8.splat(0i32)
+    let j: u64 = 0u64
+    while j < 32u64 {
+        let a0 = std.simd.u8x32.usdot(vzero, v_in, std.simd.i8x32.load_slice(w, j * 32u64))
+        let a1 = std.simd.u8x32.usdot(vzero, v_in, std.simd.i8x32.load_slice(w, (j + 1u64) * 32u64))
+        let a2 = std.simd.u8x32.usdot(vzero, v_in, std.simd.i8x32.load_slice(w, (j + 2u64) * 32u64))
+        let a3 = std.simd.u8x32.usdot(vzero, v_in, std.simd.i8x32.load_slice(w, (j + 3u64) * 32u64))
+        out[j] = bias[j] + std.simd.i32x8.reduce_add(a0)
+        out[j + 1u64] = bias[j + 1u64] + std.simd.i32x8.reduce_add(a1)
+        out[j + 2u64] = bias[j + 2u64] + std.simd.i32x8.reduce_add(a2)
+        out[j + 3u64] = bias[j + 3u64] + std.simd.i32x8.reduce_add(a3)
+        j += 4u64
+    }
+}
+
 @overflow(wrap)
 pub fn nnue_evaluate(
     net: CrimsonNet,
@@ -991,7 +1097,7 @@ pub fn nnue_evaluate(
     b: Board,
     att: AttackTables,
     flags: InsightFlags,
-    online_w: [f32; 16],
+    online_w: [f32],
     mut z2_out: [f32],
     need_aux: bool,
 ) -> EvalOutput {
@@ -1001,7 +1107,7 @@ pub fn nnue_evaluate(
     let piece_cnt = b.occ[2].popcount()
     let out_bucket = if piece_cnt <= 2u64 { 0u64 } else { std.num.min<u64>((piece_cnt - 2u64) / 4u64, 7u64) }
 
-    // 1. Wide SCReLU + Insight #5 Cross-Perspective Bilinear Value in pure i16x8.madd
+    // 1. Wide SCReLU + Insight #5 Cross-Perspective Bilinear Value in pure i16x16.madd
     let wide_raw = wide_screlu_cross_madd(stm, ntm, net.out_w.view_of(), out_bucket * NN_L1_IN, flags.use_cross_bilinear)
     let val_scaled = (wide_raw / 255i32) + net.out_b[out_bucket]
 
@@ -1029,7 +1135,7 @@ pub fn nnue_evaluate(
 
     let raw_cp = (val_scaled * 400i32) / 16320i32
 
-    // Fast exit for qsearch (75% of all nodes!): skip L2 / Volatility / Online / Policy!
+    // Fast exit for qsearch (75% of all nodes!): skip Deep Trunk / Volatility / Online / Policy!
     if !need_aux {
         return EvalOutput {
             score: std.num.clamp<i32>(raw_cp, -SCORE_MATE_IN_MAX + 200i32, SCORE_MATE_IN_MAX - 200i32),
@@ -1037,7 +1143,104 @@ pub fn nnue_evaluate(
         }
     }
 
-    // 3. Main-search Auxiliary L2 (16 neurons): takes STM's spatial accumulator stm[0..256] + Tactical Tension
+    // 3a. CrimsonNet v5: Asymmetric Dual-Depth + Dual-Perspective 2-Layer SCReLU Deep Residual Trunk!
+    if net.version == 5u32 {
+        let act_both: [u8; 512] = [0u8; 512]
+        let vzero = std.simd.i16x16.splat(0i16)
+        let v255 = std.simd.i16x16.splat(255i16)
+        let idx: u64 = 0u64
+        while idx < NN_HALF {
+            let vs = std.simd.i16x16.min(std.simd.i16x16.max(std.simd.i16x16.load_slice(stm, idx), vzero), v255)
+            let vn = std.simd.i16x16.min(std.simd.i16x16.max(std.simd.i16x16.load_slice(ntm, idx), vzero), v255)
+            let sa = std.simd.i16x16.to_array(vs)
+            let na = std.simd.i16x16.to_array(vn)
+            for k in 0..16u64 {
+                act_both[idx + k] = sa[k].to_u8()
+                act_both[NN_HALF + idx + k] = na[k].to_u8()
+            }
+            idx += 16u64
+        }
+
+        let z1_pre: [i32; 32] = [0i32; 32]
+        l1_matvec_32_v5(act_both, net.l1_w.view_of(), net.l1_b.view_of(), mut z1_pre)
+
+        if flags.use_tension && ((t_m0 | t_m1) != 0u64) {
+            let tw = net.tension_l2_w.view_of()
+            let tsum0 = std.simd.i16x16.splat(0i16)
+            let tsum1 = std.simd.i16x16.splat(0i16)
+            let m0 = t_m0
+            while m0 != 0u64 {
+                let row = pop_lsb(mut m0) * 32u64
+                tsum0 = std.simd.i16x16.wrapping_add(tsum0, std.simd.i16x16.load_slice(tw, row))
+                tsum1 = std.simd.i16x16.wrapping_add(tsum1, std.simd.i16x16.load_slice(tw, row + 16u64))
+            }
+            let m1 = t_m1
+            while m1 != 0u64 {
+                let row = (48u64 + pop_lsb(mut m1)) * 32u64
+                tsum0 = std.simd.i16x16.wrapping_add(tsum0, std.simd.i16x16.load_slice(tw, row))
+                tsum1 = std.simd.i16x16.wrapping_add(tsum1, std.simd.i16x16.load_slice(tw, row + 16u64))
+            }
+            let ta0 = std.simd.i16x16.to_array(tsum0)
+            let ta1 = std.simd.i16x16.to_array(tsum1)
+            for j in 0..16u64 {
+                z1_pre[j] += ta0[j].to_i32() << 6i32
+                z1_pre[16u64 + j] += ta1[j].to_i32() << 6i32
+            }
+        }
+
+        // Layer 1 SCReLU activation: c1 in [0, 127], z1_sq = (c1 * c1 + 63) / 127 in [0, 127]
+        let z1_sq: [u8; 32] = [0u8; 32]
+        for j in 0..32u64 {
+            let v = (z1_pre[j] + 64i32) >> 7i32
+            let c1 = if v <= 0i32 { 0i32 } else if v >= 127i32 { 127i32 } else { v }
+            z1_sq[j] = ((c1 * c1 + 63i32) / 127i32).to_u8()
+        }
+
+        // Layer 2: 32 -> 32 in 32 single-instruction u8x32.usdot ops (~4ns!)
+        let z2_pre: [i32; 32] = [0i32; 32]
+        l2_matvec_32_v5(z1_sq, net.l2_w.view_of(), net.l2_b.view_of(), mut z2_pre)
+
+        let z2: [i32; 32] = [0i32; 32]
+        let dvw = net.deep_val_w.view_of()
+        let dv_base = out_bucket * 64u64
+        let deep_sum: i32 = 0i32
+        let acc_f: f32 = 0.0f32
+        for j in 0..32u64 {
+            let v = (z2_pre[j] + 32i32) >> 6i32
+            let c2 = if v <= 0i32 { 0i32 } else if v >= 127i32 { 127i32 } else { v }
+            z2[j] = c2
+            deep_sum += z1_sq[j].to_i32() * dvw[dv_base + j].to_i32() + c2 * dvw[dv_base + 32u64 + j].to_i32()
+            let zf = c2.to_f32() * (1.0f32 / 127.0f32)
+            z2_out[j] = zf
+            if flags.use_online_adapt {
+                acc_f += online_w[j] * zf
+            }
+        }
+
+        let deep_cp = (deep_sum * 400i32) / 32512i32
+        let online_adj = if flags.use_online_adapt {
+            std.num.clamp<i32>(acc_f.to_i32(), -120i32, 120i32)
+        } else {
+            0i32
+        }
+
+        let vol_cp: i32 = 60i32
+        if flags.use_volatility {
+            let vw = net.vol_w.view_of()
+            let vsum: i32 = net.vol_b
+            for j in 0..32u64 {
+                vsum += z2[j] * vw[j].to_i32()
+            }
+            vol_cp = std.num.clamp<i32>((vsum * 100i32) / 32512i32, 15i32, 260i32)
+        }
+
+        return EvalOutput {
+            score: std.num.clamp<i32>(raw_cp + deep_cp + online_adj, -SCORE_MATE_IN_MAX + 200i32, SCORE_MATE_IN_MAX - 200i32),
+            volatility: vol_cp,
+        }
+    }
+
+    // 3b. CrimsonNet v2/v4 Main-search Auxiliary L2 (16 neurons): spatial stm[0..256] + Tension
     let act_stm: [u8; 256] = [0u8; 256]
     let vzero = std.simd.i16x16.splat(0i16)
     let v255 = std.simd.i16x16.splat(255i16)
@@ -1120,6 +1323,8 @@ pub fn nnue_compute_policy(
     let ptb = net.pol_to_b.view_of()
     let pfw = net.pol_from_w.view_of()
     let ptw = net.pol_to_w.view_of()
+    let dim = net.l2_dim
+    let scale_f: f32 = if net.version == 5u32 { 127.0f32 } else { 127.5f32 }
 
     let uf: [i32; 64] = [0i32; 64]
     let vt: [i32; 64] = [0i32; 64]
@@ -1128,8 +1333,8 @@ pub fn nnue_compute_policy(
         vt[sq] = ptb[sq].to_i32() << 7i32
     }
 
-    for j in 0..16u64 {
-        let a = (z2_norm[j] * 127.5f32).to_i32()
+    for j in 0..dim {
+        let a = (z2_norm[j] * scale_f).to_i32()
         if a <= 0i32 { continue }
         let row = j * 64u64
         for sq in 0..64u64 {
@@ -1155,6 +1360,8 @@ test "incremental accumulator matches full refresh bit-for-bit" {
     let ft_b = Vec.filled<i16>(NN_FT_OUT, 17i16)
     let net = CrimsonNet {
         loaded: true,
+        version: 4u32,
+        l2_dim: NN_L2,
         ft_w,
         ft_b,
         out_w: Vec.filled<i16>(NN_OUT_BUCKETS * NN_L1_IN, 0i16),
@@ -1163,6 +1370,8 @@ test "incremental accumulator matches full refresh bit-for-bit" {
         l1_w: Vec.filled<i8>(NN_L2 * NN_L1_DEEP, 0i8),
         l1_b: Vec.filled<i32>(NN_L2, 0i32),
         tension_l2_w: Vec.filled<i16>(NN_TENSION_IN * NN_L2, 0i16),
+        l2_w: Vec.new<i8>(),
+        l2_b: Vec.new<i32>(),
         deep_val_w: Vec.filled<i16>(NN_OUT_BUCKETS * NN_L2, 0i16),
         vol_w: Vec.filled<i16>(NN_L2, 0i16),
         vol_b: 0i32,
