@@ -367,11 +367,35 @@ pub fn see_ge(b: Board, m: u32, threshold: i32, att: AttackTables) -> bool {
     let diag = b.pieces[WB.to_u64()] | b.pieces[BB.to_u64()] | b.pieces[WQ.to_u64()] | b.pieces[BQ.to_u64()]
     let orth = b.pieces[WR.to_u64()] | b.pieces[BR.to_u64()] | b.pieces[WQ.to_u64()] | b.pieces[BQ.to_u64()]
 
+    // Pin-aware SEE: exclude pieces pinned to their own king off the capture ray!
+    // Prevents catastrophic pruning of winning captures against pinned defenders (e.g., Qxf6 vs pinned g7).
+    let pinned_out: [u64; 2] = [0u64, 0u64]
+    let to_bit = 1u64 << to
+    for s in 0..2u64 {
+        let ksq = b.king_sq[s].to_u64()
+        let opp_occ = b.occ[s ^ 1u64] & occ
+        let snipers = (att.bishop_empty[ksq] & (diag & opp_occ)) | (att.rook_empty[ksq] & (orth & opp_occ))
+        if snipers != 0u64 {
+            let my_occ = b.occ[s] & occ
+            let sn = snipers
+            while sn != 0u64 {
+                let ssq = pop_lsb(mut sn)
+                let ray = att.between[ksq * 64u64 + ssq]
+                let bo = ray & occ
+                if bo != 0u64 && (bo & (bo - 1u64)) == 0u64 {
+                    if (bo & my_occ) != 0u64 && ((ray | (1u64 << ssq)) & to_bit) == 0u64 {
+                        pinned_out[s] |= bo
+                    }
+                }
+            }
+        }
+    }
+
     let attackers = b.attackers_to(to, occ, att) & occ
     let stm = b.side ^ 1u8
 
     while true {
-        let my_att = attackers & b.occ[stm.to_u64()]
+        let my_att = attackers & b.occ[stm.to_u64()] & (~pinned_out[stm.to_u64()])
         if my_att == 0u64 { break }
 
         let base = stm.to_u64() * 6u64

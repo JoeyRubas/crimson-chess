@@ -149,10 +149,10 @@ fn play_selfplay_game(
         let _ = b.do_move(ml.moves[pick], z)
     }
 
-    // Verify opening isn't already completely busted
+    // Verify opening isn't already completely busted (allow natural UHO-like mild imbalances up to +/-360cp!)
     let check_lim = SearchLimits.nodes(2000u64)
     let open_res = search_position(mut worker, mut b, check_lim, att, z, tt, net, stop_flag)
-    if open_res.best_move == MOVE_NONE || open_res.score > 260i32 || open_res.score < -260i32 {
+    if open_res.best_move == MOVE_NONE || open_res.score > 360i32 || open_res.score < -360i32 {
         return 0u64
     }
 

@@ -465,7 +465,7 @@ class CrimsonNetV6(nn.Module):
         rem = idx % FT_SHARED
         shared_idx = torch.where(is_pad, torch.full_like(idx, FT_SHARED), rem)
         out = self.ft_shared(shared_idx) + self.ft_delta(idx) + self.ft_b
-        if self.ft_zone is not None:
+        if getattr(self, "ft_zone", None) is not None:
             bkt = torch.clamp(idx // FT_SHARED, 0, 31)
             z_bkt = self.zone_lut[bkt]
             zone_idx = torch.where(is_pad, torch.full_like(idx, 8 * FT_SHARED), z_bkt * FT_SHARED + rem)
@@ -646,7 +646,7 @@ class CrimsonNetV7(nn.Module):
         rem = idx % FT_SHARED
         shared_idx = torch.where(is_pad, torch.full_like(idx, FT_SHARED), rem)
         out = self.ft_shared(shared_idx) + self.ft_delta(idx) + self.ft_b
-        if self.ft_zone is not None:
+        if getattr(self, "ft_zone", None) is not None:
             bkt = torch.clamp(idx // FT_SHARED, 0, 31)
             z_bkt = self.zone_lut[bkt]
             zone_idx = torch.where(is_pad, torch.full_like(idx, 8 * FT_SHARED), z_bkt * FT_SHARED + rem)

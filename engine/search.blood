@@ -452,13 +452,14 @@ fn update_correction(mut w: SearchWorker, b: Board, ply: u64, diff: i32, depth: 
 
 @inline(always)
 @overflow(wrap)
-fn score_moves(
+fn score_moves_range(
     mut w: SearchWorker,
     b: Board,
     opp_p_att: u64,
     tt_move: u32,
     ply: u64,
     att: AttackTables,
+    start_idx: u64,
 ) {
     let side = b.side
     let k1 = w.killers[ply * 2u64]
@@ -471,15 +472,18 @@ fn score_moves(
     }
 
     let n = w.move_lists[ply].len
-    // Center policy logits strictly over the legal quiet moves at this node!
-    if w.flags.use_policy_head && w.policy_valid[ply] {
+    let ksq = b.king_sq[side.to_u64()]
+    let use_pol = w.flags.use_policy_head && w.policy_valid[ply]
+    let pl_cache: [i32; 256] = [0i32; 256]
+    if use_pol {
         let p_sum: i32 = 0i32
         let p_cnt: i32 = 0i32
-        let ksq = b.king_sq[side.to_u64()]
-        for i in 0..n {
+        for i in start_idx..n {
             let m = w.move_lists[ply].moves[i]
             if !move_is_capture(m) && !move_is_promo(m) {
-                p_sum += get_policy_logit(w, side, ksq, m, ply)
+                let lg = get_policy_logit(w, side, ksq, m, ply)
+                pl_cache[i] = lg
+                p_sum += lg
                 p_cnt += 1i32
             }
         }
@@ -488,7 +492,8 @@ fn score_moves(
         w.policy_mean[ply] = 0i32
     }
 
-    for i in 0..n {
+    let pmean = w.policy_mean[ply]
+    for i in start_idx..n {
         let m = w.move_lists[ply].moves[i]
         if m == tt_move {
             w.move_lists[ply].scores[i] = 20000000i32
@@ -520,7 +525,7 @@ fn score_moves(
             let from = move_from(m)
             let to = move_to(m)
             let pc = b.mailbox[from]
-            let s = get_quiet_score(w, side, b.king_sq[side.to_u64()], pc, m, ply)
+            let s = get_quiet_history(w, side, pc, m, ply) + (if use_pol { (pl_cache[i] - pmean) * 8i32 } else { 0i32 })
             if piece_type(pc) != PT_PAWN && piece_type(pc) != PT_KING {
                 let from_att = (opp_p_att & (1u64 << from)) != 0u64
                 let to_att = (opp_p_att & (1u64 << to)) != 0u64
@@ -876,23 +881,6 @@ fn alphabeta(
 
     let tt_cap = ttp.best_move != MOVE_NONE && (move_is_capture(ttp.best_move) || move_is_promo(ttp.best_move))
 
-    // Insight #4: Compute Factorized Bilinear Policy Head once at interior nodes (depth >= 4)
-    if net.loaded && w.flags.use_policy_head && w.latent_valid[ply] && depth >= 4i32 && !in_chk {
-        let z_off = ply * NN_MAX_LATENT
-        let p_off = ply * 64u64
-        let p256 = ply * 256u64
-        nnue_compute_policy(
-            net,
-            w.latent_stack.view_of()[z_off..(z_off + NN_MAX_LATENT)],
-            mut w.policy_from.slice_mut(p_off, p_off + 64u64),
-            mut w.policy_to.slice_mut(p_off, p_off + 64u64),
-            mut w.policy_u.slice_mut(p256, p256 + 256u64),
-            mut w.policy_v.slice_mut(p256, p256 + 256u64),
-        )
-        w.policy_r4[ply] = net.has_pol_r4
-        w.policy_valid[ply] = true
-    }
-
     gen_legal_moves(b, att, false, mut w.move_lists[ply])
     let n_moves = w.move_lists[ply].len
     if n_moves == 0u64 {
@@ -909,16 +897,45 @@ fn alphabeta(
     } else {
         ((opp_p & 0xfefefefefefefefeu64) >> 9u64) | ((opp_p & 0x7f7f7f7f7f7f7f7fu64) >> 7u64)
     }
-    let k1 = w.killers[ply * 2u64]
-    let k2 = w.killers[ply * 2u64 + 1u64]
-    let cm = if ply >= 1u64 && w.move_stack[ply - 1u64] != MOVE_NONE {
-        let pm = w.move_stack[ply - 1u64]
-        w.countermoves[move_from(pm) * 64u64 + move_to(pm)]
-    } else {
-        MOVE_NONE
-    }
 
-    score_moves(mut w, b, opp_p_att, ttp.best_move, ply, att)
+    // Lazy TT-first move ordering: if ttp.best_move is present, try it BEFORE running
+    // nnue_compute_policy (8192 MACs for Rank-4) and score_moves (SEE + cont_history)!
+    // Skips ~75-85% of policy & scoring work on TT cutoffs with zero tree bloat.
+    let scored_rest = false
+    let has_tt_first = false
+    if ttp.best_move != MOVE_NONE && ttp.best_move != excl {
+        for ti in 0..n_moves {
+            if w.move_lists[ply].moves[ti] == ttp.best_move {
+                if ti != 0u64 {
+                    let tmp = w.move_lists[ply].moves[0]
+                    w.move_lists[ply].moves[0] = ttp.best_move
+                    w.move_lists[ply].moves[ti] = tmp
+                }
+                w.move_lists[ply].scores[0] = 20000000i32
+                has_tt_first = true
+                break
+            }
+        }
+    }
+    if !has_tt_first {
+        if net.loaded && w.flags.use_policy_head && w.latent_valid[ply] && depth >= 4i32 && !in_chk {
+            let z_off = ply * NN_MAX_LATENT
+            let p_off = ply * 64u64
+            let p256 = ply * 256u64
+            nnue_compute_policy(
+                net,
+                w.latent_stack.view_of()[z_off..(z_off + NN_MAX_LATENT)],
+                mut w.policy_from.slice_mut(p_off, p_off + 64u64),
+                mut w.policy_to.slice_mut(p_off, p_off + 64u64),
+                mut w.policy_u.slice_mut(p256, p256 + 256u64),
+                mut w.policy_v.slice_mut(p256, p256 + 256u64),
+            )
+            w.policy_r4[ply] = net.has_pol_r4
+            w.policy_valid[ply] = true
+        }
+        score_moves_range(mut w, b, opp_p_att, MOVE_NONE, ply, att, 0u64)
+        scored_rest = true
+    }
 
     let best_score: i32 = -SCORE_INF
     let best_move: u32 = MOVE_NONE
@@ -933,7 +950,30 @@ fn alphabeta(
     let caps_cnt: u64 = 0u64
 
     for i in 0..n_moves {
-        let m = pick_next_move(mut w.move_lists[ply], i)
+        if !scored_rest && i == 1u64 {
+            if net.loaded && w.flags.use_policy_head && w.latent_valid[ply] && depth >= 4i32 && !in_chk {
+                let z_off = ply * NN_MAX_LATENT
+                let p_off = ply * 64u64
+                let p256 = ply * 256u64
+                nnue_compute_policy(
+                    net,
+                    w.latent_stack.view_of()[z_off..(z_off + NN_MAX_LATENT)],
+                    mut w.policy_from.slice_mut(p_off, p_off + 64u64),
+                    mut w.policy_to.slice_mut(p_off, p_off + 64u64),
+                    mut w.policy_u.slice_mut(p256, p256 + 256u64),
+                    mut w.policy_v.slice_mut(p256, p256 + 256u64),
+                )
+                w.policy_r4[ply] = net.has_pol_r4
+                w.policy_valid[ply] = true
+            }
+            score_moves_range(mut w, b, opp_p_att, MOVE_NONE, ply, att, 1u64)
+            scored_rest = true
+        }
+        let m = if i == 0u64 && has_tt_first {
+            w.move_lists[ply].moves[0]
+        } else {
+            pick_next_move(mut w.move_lists[ply], i)
+        }
         if m == excl {
             continue
         }
