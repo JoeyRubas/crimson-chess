@@ -30,8 +30,17 @@ static const uint8_t KING_BUCKET_16[64] = {
 
 static inline uint32_t nn_feature_idx_bkt(int persp, int ksq_raw, int pc, int sq, int ft_buckets) {
     int ksq_rel = (persp == 0) ? ksq_raw : (ksq_raw ^ 56);
-    int mirror = ((ksq_rel & 7) >= 4) ? 7 : 0;
-    int bucket = (ft_buckets == 16) ? KING_BUCKET_16[ksq_rel] : KING_BUCKET[ksq_rel];
+    int f = ksq_rel & 7;
+    int mirror = (f >= 4) ? 7 : 0;
+    int bucket;
+    if (ft_buckets == 32) {
+        int mf = (f < 4) ? f : (7 - f);
+        bucket = (ksq_rel >> 3) * 4 + mf;
+    } else if (ft_buckets == 16) {
+        bucket = KING_BUCKET_16[ksq_rel];
+    } else {
+        bucket = KING_BUCKET[ksq_rel];
+    }
     int p_rel = (persp == 0) ? pc : (((pc < 6 ? 1 : 0) * 6) + (pc < 6 ? pc : pc - 6));
     int sq_rel = ((persp == 0) ? sq : (sq ^ 56)) ^ mirror;
     return (uint32_t)(bucket * 768 + p_rel * 64 + sq_rel);

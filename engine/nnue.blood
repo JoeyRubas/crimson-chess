@@ -132,7 +132,7 @@ pub fn CrimsonNet.load(path: str) -> CrimsonNet needs { std.sys.Fs } {
     let is_v4 = version == 4u32
     let ft_buckets: u64 = if is_v6 || is_v7 { read_i32_le(d, 12u64).to_u64() } else { NN_FT_BUCKETS }
     let ft_out: u64 = if is_v6 || is_v7 { read_i32_le(d, 16u64).to_u64() } else { NN_FT_OUT }
-    if (ft_buckets != 8u64 && ft_buckets != 16u64) || (ft_out != 512u64 && ft_out != 768u64) {
+    if (ft_buckets != 8u64 && ft_buckets != 16u64 && ft_buckets != 32u64) || (ft_out != 512u64 && ft_out != 768u64) {
         return CrimsonNet.empty()
     }
     let ft_in = ft_buckets * 768u64
@@ -297,10 +297,24 @@ pub fn CrimsonNet.load(path: str) -> CrimsonNet needs { std.sys.Fs } {
 
 @inline(always)
 @overflow(wrap)
+fn king_bucket_for(ksq_rel: u64, ft_buckets: u64) -> u64 {
+    if ft_buckets == 32u64 {
+        let f = ksq_rel & 7u64
+        let mf = if f < 4u64 { f } else { 7u64 - f }
+        (ksq_rel >> 3u64) * 4u64 + mf
+    } else if ft_buckets == 16u64 {
+        KING_BUCKET_16[ksq_rel]
+    } else {
+        KING_BUCKET[ksq_rel]
+    }
+}
+
+@inline(always)
+@overflow(wrap)
 pub fn nn_feature_idx(persp: u8, ksq_raw: u64, pc: u8, sq: u64, ft_buckets: u64) -> u64 {
     let ksq_rel = if persp == WHITE { ksq_raw } else { ksq_raw ^ 56u64 }
     let mirror: u64 = if file_of(ksq_rel) >= 4u64 { 7u64 } else { 0u64 }
-    let bucket = if ft_buckets == 16u64 { KING_BUCKET_16[ksq_rel] } else { KING_BUCKET[ksq_rel] }
+    let bucket = king_bucket_for(ksq_rel, ft_buckets)
     let p_rel = if persp == WHITE {
         pc.to_u64()
     } else {
@@ -316,8 +330,8 @@ pub fn nn_feature_idx(persp: u8, ksq_raw: u64, pc: u8, sq: u64, ft_buckets: u64)
 pub fn nn_king_needs_refresh(persp: u8, old_ksq: u64, new_ksq: u64, ft_buckets: u64) -> bool {
     let ok = if persp == WHITE { old_ksq } else { old_ksq ^ 56u64 }
     let nk = if persp == WHITE { new_ksq } else { new_ksq ^ 56u64 }
-    let b_ok = if ft_buckets == 16u64 { KING_BUCKET_16[ok] } else { KING_BUCKET[ok] }
-    let b_nk = if ft_buckets == 16u64 { KING_BUCKET_16[nk] } else { KING_BUCKET[nk] }
+    let b_ok = king_bucket_for(ok, ft_buckets)
+    let b_nk = king_bucket_for(nk, ft_buckets)
     (b_ok != b_nk) || ((file_of(ok) >= 4u64) != (file_of(nk) >= 4u64))
 }
 
@@ -355,10 +369,10 @@ pub struct AccStack {
     pub black: Vec<i16>,           // MAX_PLY * NN_MAX_FT_OUT (768)
     pub computed: [bool; 128],
     pub deltas: [AccMoveDelta; 128],
-    // Finny Accumulator Cache: [persp 2 * bucket 16 * mirror 2 = 64 slots]
-    pub finny_acc: Vec<i16>,       // 64 * NN_MAX_FT_OUT
-    pub finny_bb: Vec<u64>,        // 64 * 12
-    pub finny_valid: [bool; 64],
+    // Finny Accumulator Cache: [persp 2 * bucket 32 * mirror 2 = 128 slots]
+    pub finny_acc: Vec<i16>,       // 128 * NN_MAX_FT_OUT
+    pub finny_bb: Vec<u64>,        // 128 * 12
+    pub finny_valid: [bool; 128],
 }
 
 pub fn AccStack.new() -> AccStack {
@@ -367,14 +381,14 @@ pub fn AccStack.new() -> AccStack {
         black: Vec.filled<i16>(MAX_PLY * NN_MAX_FT_OUT, 0i16),
         computed: [false; 128],
         deltas: [AccMoveDelta.empty(); 128],
-        finny_acc: Vec.filled<i16>(64u64 * NN_MAX_FT_OUT, 0i16),
-        finny_bb: Vec.filled<u64>(64u64 * 12u64, 0u64),
-        finny_valid: [false; 64],
+        finny_acc: Vec.filled<i16>(128u64 * NN_MAX_FT_OUT, 0i16),
+        finny_bb: Vec.filled<u64>(128u64 * 12u64, 0u64),
+        finny_valid: [false; 128],
     }
 }
 
 pub fn AccStack.clear_finny(mut st: AccStack) {
-    for i in 0..64u64 {
+    for i in 0..128u64 {
         st.finny_valid[i] = false
     }
 }
@@ -419,7 +433,7 @@ fn acc_refresh_finny_inplace(
     persp: u8,
     mut finny_acc: [i16],
     mut finny_bb: [u64],
-    mut finny_valid: [bool; 64],
+    mut finny_valid: [bool; 128],
     mut dst: [i16],
     dst_off: u64,
 ) {
@@ -430,8 +444,8 @@ fn acc_refresh_finny_inplace(
     let ksq = b.king_sq[persp.to_u64()].to_u64()
     let ksq_rel = if persp == WHITE { ksq } else { ksq ^ 56u64 }
     let mirror_bit: u64 = if file_of(ksq_rel) >= 4u64 { 1u64 } else { 0u64 }
-    let bucket = if ft_bkts == 16u64 { KING_BUCKET_16[ksq_rel] } else { KING_BUCKET[ksq_rel] }
-    let slot = persp.to_u64() * 32u64 + bucket * 2u64 + mirror_bit
+    let bucket = king_bucket_for(ksq_rel, ft_bkts)
+    let slot = persp.to_u64() * 64u64 + bucket * 2u64 + mirror_bit
     let f_off = slot * NN_MAX_FT_OUT
     let bb_off = slot * 12u64
 

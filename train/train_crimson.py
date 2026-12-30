@@ -32,6 +32,18 @@ OUT_BUCKETS = 8
 REC_SIZE = 52
 EVAL_SCALE = 400.0
 
+# Mapping from each of 32 exact mirrored king squares (rank*4 + min(file, 7-file)) to 8 macro king zones
+ZONE8_OF_BKT32 = [
+    0, 0, 1, 2,  # rank 1: a1/h1, b1/g1, c1/f1, d1/e1
+    3, 3, 4, 4,  # rank 2
+    5, 5, 6, 6,  # rank 3
+    5, 5, 6, 6,  # rank 4
+    7, 7, 7, 7,  # rank 5
+    7, 7, 7, 7,  # rank 6
+    7, 7, 7, 7,  # rank 7
+    7, 7, 7, 7,  # rank 8
+]
+
 
 def load_c_decoder():
     so_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "libloader.so")
@@ -363,7 +375,7 @@ class CrimsonNetV6(nn.Module):
     """
     def __init__(self, ft_buckets=16, ft_out=512):
         super().__init__()
-        assert ft_buckets in (8, 16)
+        assert ft_buckets in (8, 16, 32)
         assert ft_out in (512, 768)
         self.ft_buckets = ft_buckets
         self.ft_in = ft_buckets * FT_SHARED
@@ -371,14 +383,20 @@ class CrimsonNetV6(nn.Module):
         self.half = ft_out // 2
         self.l1_in = self.half * 3
         self.l1_deep = self.half
+        self.use_zone = (ft_buckets == 32)
 
         self.ft_shared = nn.EmbeddingBag(FT_SHARED + 1, ft_out, mode="sum", padding_idx=FT_SHARED)
+        self.ft_zone = nn.EmbeddingBag(8 * FT_SHARED + 1, ft_out, mode="sum", padding_idx=8 * FT_SHARED) if self.use_zone else None
         self.ft_delta = nn.EmbeddingBag(self.ft_in + 1, ft_out, mode="sum", padding_idx=self.ft_in)
+        if self.use_zone:
+            self.register_buffer("zone_lut", torch.tensor(ZONE8_OF_BKT32, dtype=torch.long))
         nn.init.normal_(self.ft_shared.weight, mean=0.0, std=0.032)
         nn.init.zeros_(self.ft_delta.weight)
         with torch.no_grad():
             self.ft_shared.weight[FT_SHARED].zero_()
             self.ft_delta.weight[self.ft_in].zero_()
+            if self.ft_zone is not None:
+                self.ft_zone.weight.zero_()
         self.ft_b = nn.Parameter(torch.zeros(ft_out))
 
         # Wide direct Value Path (l1_in -> 8 buckets, factorized shared + delta)
@@ -411,8 +429,15 @@ class CrimsonNetV6(nn.Module):
 
     def _embed_sum(self, idx):
         is_pad = (idx == self.ft_in)
-        shared_idx = torch.where(is_pad, torch.full_like(idx, FT_SHARED), idx % FT_SHARED)
-        return self.ft_shared(shared_idx) + self.ft_delta(idx) + self.ft_b
+        rem = idx % FT_SHARED
+        shared_idx = torch.where(is_pad, torch.full_like(idx, FT_SHARED), rem)
+        out = self.ft_shared(shared_idx) + self.ft_delta(idx) + self.ft_b
+        if self.ft_zone is not None:
+            bkt = torch.clamp(idx // FT_SHARED, 0, 31)
+            z_bkt = self.zone_lut[bkt]
+            zone_idx = torch.where(is_pad, torch.full_like(idx, 8 * FT_SHARED), z_bkt * FT_SHARED + rem)
+            out = out + self.ft_zone(zone_idx)
+        return out
 
     def forward(self, stm_idx, ntm_idx, tension, bucket):
         acc_stm = self._embed_sum(stm_idx)
@@ -444,8 +469,13 @@ class CrimsonNetV6(nn.Module):
 
     @torch.no_grad()
     def clamp_weights_(self):
-        self.ft_shared.weight.clamp_(-1.60, 1.60)
-        self.ft_delta.weight.clamp_(-0.55, 0.55)
+        self.ft_shared.weight.clamp_(-1.55, 1.55)
+        if self.ft_zone is not None:
+            self.ft_zone.weight.clamp_(-0.35, 0.35)
+            self.ft_zone.weight[8 * FT_SHARED].zero_()
+            self.ft_delta.weight.clamp_(-0.35, 0.35)
+        else:
+            self.ft_delta.weight.clamp_(-0.55, 0.55)
         self.ft_shared.weight[FT_SHARED].zero_()
         self.ft_delta.weight[self.ft_in].zero_()
         self.ft_b.clamp_(-1.98, 1.98)
@@ -476,6 +506,10 @@ class CrimsonNetV6(nn.Module):
             return np.clip(np.round(t.detach().cpu().numpy() * scale), -2147483647, 2147483647).astype("<i4")
 
         ft_folded = self.ft_shared.weight[:FT_SHARED].repeat(self.ft_buckets, 1) + self.ft_delta.weight[:self.ft_in]
+        if self.ft_zone is not None:
+            zw = self.ft_zone.weight[: 8 * FT_SHARED].view(8, FT_SHARED, self.ft_out)
+            z_expanded = zw[self.zone_lut].reshape(self.ft_in, self.ft_out)
+            ft_folded = ft_folded + z_expanded
         out_folded = self.out_shared.unsqueeze(0) + self.out_delta
         tv_folded = self.ten_val_shared.unsqueeze(0) + self.ten_val_delta
         dv_folded = self.deep_val_shared.unsqueeze(0) + self.deep_val_delta
@@ -559,8 +593,15 @@ class CrimsonNetV7(nn.Module):
 
     def _embed_sum(self, idx):
         is_pad = (idx == self.ft_in)
-        shared_idx = torch.where(is_pad, torch.full_like(idx, FT_SHARED), idx % FT_SHARED)
-        return self.ft_shared(shared_idx) + self.ft_delta(idx) + self.ft_b
+        rem = idx % FT_SHARED
+        shared_idx = torch.where(is_pad, torch.full_like(idx, FT_SHARED), rem)
+        out = self.ft_shared(shared_idx) + self.ft_delta(idx) + self.ft_b
+        if self.ft_zone is not None:
+            bkt = torch.clamp(idx // FT_SHARED, 0, 31)
+            z_bkt = self.zone_lut[bkt]
+            zone_idx = torch.where(is_pad, torch.full_like(idx, 8 * FT_SHARED), z_bkt * FT_SHARED + rem)
+            out = out + self.ft_zone(zone_idx)
+        return out
 
     def forward(self, stm_idx, ntm_idx, tension, bucket):
         acc_stm = self._embed_sum(stm_idx)
@@ -592,8 +633,13 @@ class CrimsonNetV7(nn.Module):
 
     @torch.no_grad()
     def clamp_weights_(self):
-        self.ft_shared.weight.clamp_(-1.60, 1.60)
-        self.ft_delta.weight.clamp_(-0.55, 0.55)
+        self.ft_shared.weight.clamp_(-1.55, 1.55)
+        if self.ft_zone is not None:
+            self.ft_zone.weight.clamp_(-0.35, 0.35)
+            self.ft_zone.weight[8 * FT_SHARED].zero_()
+            self.ft_delta.weight.clamp_(-0.35, 0.35)
+        else:
+            self.ft_delta.weight.clamp_(-0.55, 0.55)
         self.ft_shared.weight[FT_SHARED].zero_()
         self.ft_delta.weight[self.ft_in].zero_()
         self.ft_b.clamp_(-1.98, 1.98)
@@ -624,6 +670,10 @@ class CrimsonNetV7(nn.Module):
             return np.clip(np.round(t.detach().cpu().numpy() * scale), -2147483647, 2147483647).astype("<i4")
 
         ft_folded = self.ft_shared.weight[:FT_SHARED].repeat(self.ft_buckets, 1) + self.ft_delta.weight[:self.ft_in]
+        if self.ft_zone is not None:
+            zw = self.ft_zone.weight[: 8 * FT_SHARED].view(8, FT_SHARED, self.ft_out)
+            z_expanded = zw[self.zone_lut].reshape(self.ft_in, self.ft_out)
+            ft_folded = ft_folded + z_expanded
         out_folded = self.out_shared.unsqueeze(0) + self.out_delta
         tv_folded = self.ten_val_shared.unsqueeze(0) + self.ten_val_delta
         dv_folded = self.deep_val_shared.unsqueeze(0) + self.deep_val_delta
@@ -658,7 +708,7 @@ def main():
     ap.add_argument("--data", nargs="+", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--arch", choices=["v4", "v5", "v6", "v7"], default="v7")
-    ap.add_argument("--ft-buckets", type=int, choices=[8, 16], default=16)
+    ap.add_argument("--ft-buckets", type=int, choices=[8, 16, 32], default=16)
     ap.add_argument("--ft-out", type=int, choices=[512, 768], default=512)
     ap.add_argument("--phase-wdl", action="store_true", help="Use phase-adaptive WDL blend (higher game outcome weight in endgame)")
     ap.add_argument("--ckpt-out", default="")
@@ -797,6 +847,8 @@ def main():
         model.load_state_dict(torch.load(args.resume, map_location=device, weights_only=True))
 
     delta_params = [model.ft_delta.weight, model.out_delta, model.ten_val_delta, model.deep_val_delta]
+    if getattr(model, "ft_zone", None) is not None:
+        delta_params.append(model.ft_zone.weight)
     delta_ids = {id(p) for p in delta_params}
     base_params = [p for p in model.parameters() if id(p) not in delta_ids]
 
