@@ -265,6 +265,10 @@ pub struct AccStack {
     pub black: Vec<i16>,           // MAX_PLY * 512
     pub computed: [bool; 128],
     pub deltas: [AccMoveDelta; 128],
+    // Finny Accumulator Cache: [persp 2 * bucket 8 * mirror 2 = 32 slots]
+    pub finny_acc: Vec<i16>,       // 32 * 512
+    pub finny_bb: Vec<u64>,        // 32 * 12
+    pub finny_valid: [bool; 32],
 }
 
 pub fn AccStack.new() -> AccStack {
@@ -273,6 +277,15 @@ pub fn AccStack.new() -> AccStack {
         black: Vec.filled<i16>(MAX_PLY * NN_FT_OUT, 0i16),
         computed: [false; 128],
         deltas: [AccMoveDelta.empty(); 128],
+        finny_acc: Vec.filled<i16>(32u64 * NN_FT_OUT, 0i16),
+        finny_bb: Vec.filled<u64>(32u64 * 12u64, 0u64),
+        finny_valid: [false; 32],
+    }
+}
+
+pub fn AccStack.clear_finny(mut st: AccStack) {
+    for i in 0..32u64 {
+        st.finny_valid[i] = false
     }
 }
 
@@ -284,9 +297,9 @@ pub fn acc_refresh_persp(net: CrimsonNet, b: Board, persp: u8, mut dst: [i16]) {
 
     let i: u64 = 0u64
     while i < NN_FT_OUT {
-        let v = std.simd.i16x8.load_slice(ft_b, i)
-        std.simd.i16x8.store_slice(v, mut dst, i)
-        i += 8u64
+        let v = std.simd.i16x16.load_slice(ft_b, i)
+        std.simd.i16x16.store_slice(v, mut dst, i)
+        i += 16u64
     }
 
     for pc_u in 0..12u64 {
@@ -298,12 +311,86 @@ pub fn acc_refresh_persp(net: CrimsonNet, b: Board, persp: u8, mut dst: [i16]) {
             let row = f * NN_FT_OUT
             let j: u64 = 0u64
             while j < NN_FT_OUT {
-                let cur = std.simd.i16x8.load_slice(dst, j)
-                let w = std.simd.i16x8.load_slice(ft_w, row + j)
-                std.simd.i16x8.store_slice(std.simd.i16x8.wrapping_add(cur, w), mut dst, j)
-                j += 8u64
+                let cur = std.simd.i16x16.load_slice(dst, j)
+                let w = std.simd.i16x16.load_slice(ft_w, row + j)
+                std.simd.i16x16.store_slice(std.simd.i16x16.wrapping_add(cur, w), mut dst, j)
+                j += 16u64
             }
         }
+    }
+}
+
+@overflow(wrap)
+fn acc_refresh_finny_inplace(
+    net: CrimsonNet,
+    b: Board,
+    persp: u8,
+    mut finny_acc: [i16],
+    mut finny_bb: [u64],
+    mut finny_valid: [bool; 32],
+    mut dst: [i16],
+    dst_off: u64,
+) {
+    let ft_b = net.ft_b.view_of()
+    let ft_w = net.ft_w.view_of()
+    let ksq = b.king_sq[persp.to_u64()].to_u64()
+    let ksq_rel = if persp == WHITE { ksq } else { ksq ^ 56u64 }
+    let mirror_bit: u64 = if file_of(ksq_rel) >= 4u64 { 1u64 } else { 0u64 }
+    let bucket = KING_BUCKET[ksq_rel]
+    let slot = persp.to_u64() * 16u64 + bucket * 2u64 + mirror_bit
+    let f_off = slot * NN_FT_OUT
+    let bb_off = slot * 12u64
+
+    if !finny_valid[slot] {
+        let i: u64 = 0u64
+        while i < NN_FT_OUT {
+            let v = std.simd.i16x16.load_slice(ft_b, i)
+            std.simd.i16x16.store_slice(v, mut finny_acc, f_off + i)
+            i += 16u64
+        }
+        for pc_u in 0..12u64 {
+            finny_bb[bb_off + pc_u] = 0u64
+        }
+        finny_valid[slot] = true
+    }
+
+    for pc_u in 0..12u64 {
+        let old_bb = finny_bb[bb_off + pc_u]
+        let new_bb = b.pieces[pc_u]
+        if old_bb == new_bb { continue }
+        let pc = pc_u.to_u8()
+        let rem = old_bb & (~new_bb)
+        while rem != 0u64 {
+            let sq = pop_lsb(mut rem)
+            let row = nn_feature_idx(persp, ksq, pc, sq) * NN_FT_OUT
+            let j: u64 = 0u64
+            while j < NN_FT_OUT {
+                let cur = std.simd.i16x16.load_slice(finny_acc, f_off + j)
+                let w = std.simd.i16x16.load_slice(ft_w, row + j)
+                std.simd.i16x16.store_slice(std.simd.i16x16.wrapping_sub(cur, w), mut finny_acc, f_off + j)
+                j += 16u64
+            }
+        }
+        let add = new_bb & (~old_bb)
+        while add != 0u64 {
+            let sq = pop_lsb(mut add)
+            let row = nn_feature_idx(persp, ksq, pc, sq) * NN_FT_OUT
+            let j: u64 = 0u64
+            while j < NN_FT_OUT {
+                let cur = std.simd.i16x16.load_slice(finny_acc, f_off + j)
+                let w = std.simd.i16x16.load_slice(ft_w, row + j)
+                std.simd.i16x16.store_slice(std.simd.i16x16.wrapping_add(cur, w), mut finny_acc, f_off + j)
+                j += 16u64
+            }
+        }
+        finny_bb[bb_off + pc_u] = new_bb
+    }
+
+    let i: u64 = 0u64
+    while i < NN_FT_OUT {
+        let v = std.simd.i16x16.load_slice(finny_acc, f_off + i)
+        std.simd.i16x16.store_slice(v, mut dst, dst_off + i)
+        i += 16u64
     }
 }
 
@@ -323,12 +410,12 @@ fn acc_apply_delta_inplace(
         let a0 = nn_feature_idx(persp, ksq, d.add_pc[0], d.add_sq[0].to_u64()) * NN_FT_OUT
         let j: u64 = 0u64
         while j < NN_FT_OUT {
-            let v = std.simd.i16x8.load_slice(buf, src_off + j)
-            let vr = std.simd.i16x8.load_slice(ft_w, r0 + j)
-            let va = std.simd.i16x8.load_slice(ft_w, a0 + j)
-            let res = std.simd.i16x8.wrapping_add(std.simd.i16x8.wrapping_sub(v, vr), va)
-            std.simd.i16x8.store_slice(res, mut buf, dst_off + j)
-            j += 8u64
+            let v = std.simd.i16x16.load_slice(buf, src_off + j)
+            let vr = std.simd.i16x16.load_slice(ft_w, r0 + j)
+            let va = std.simd.i16x16.load_slice(ft_w, a0 + j)
+            let res = std.simd.i16x16.wrapping_add(std.simd.i16x16.wrapping_sub(v, vr), va)
+            std.simd.i16x16.store_slice(res, mut buf, dst_off + j)
+            j += 16u64
         }
     } else if d.num_rem == 2u8 && d.num_add == 1u8 {
         let r0 = nn_feature_idx(persp, ksq, d.rem_pc[0], d.rem_sq[0].to_u64()) * NN_FT_OUT
@@ -336,15 +423,15 @@ fn acc_apply_delta_inplace(
         let a0 = nn_feature_idx(persp, ksq, d.add_pc[0], d.add_sq[0].to_u64()) * NN_FT_OUT
         let j: u64 = 0u64
         while j < NN_FT_OUT {
-            let v = std.simd.i16x8.load_slice(buf, src_off + j)
-            let vr0 = std.simd.i16x8.load_slice(ft_w, r0 + j)
-            let vr1 = std.simd.i16x8.load_slice(ft_w, r1 + j)
-            let va0 = std.simd.i16x8.load_slice(ft_w, a0 + j)
-            let t1 = std.simd.i16x8.wrapping_sub(v, vr0)
-            let t2 = std.simd.i16x8.wrapping_sub(t1, vr1)
-            let res = std.simd.i16x8.wrapping_add(t2, va0)
-            std.simd.i16x8.store_slice(res, mut buf, dst_off + j)
-            j += 8u64
+            let v = std.simd.i16x16.load_slice(buf, src_off + j)
+            let vr0 = std.simd.i16x16.load_slice(ft_w, r0 + j)
+            let vr1 = std.simd.i16x16.load_slice(ft_w, r1 + j)
+            let va0 = std.simd.i16x16.load_slice(ft_w, a0 + j)
+            let t1 = std.simd.i16x16.wrapping_sub(v, vr0)
+            let t2 = std.simd.i16x16.wrapping_sub(t1, vr1)
+            let res = std.simd.i16x16.wrapping_add(t2, va0)
+            std.simd.i16x16.store_slice(res, mut buf, dst_off + j)
+            j += 16u64
         }
     } else if d.num_rem == 2u8 && d.num_add == 2u8 {
         let r0 = nn_feature_idx(persp, ksq, d.rem_pc[0], d.rem_sq[0].to_u64()) * NN_FT_OUT
@@ -353,24 +440,24 @@ fn acc_apply_delta_inplace(
         let a1 = nn_feature_idx(persp, ksq, d.add_pc[1], d.add_sq[1].to_u64()) * NN_FT_OUT
         let j: u64 = 0u64
         while j < NN_FT_OUT {
-            let v = std.simd.i16x8.load_slice(buf, src_off + j)
-            let vr0 = std.simd.i16x8.load_slice(ft_w, r0 + j)
-            let vr1 = std.simd.i16x8.load_slice(ft_w, r1 + j)
-            let va0 = std.simd.i16x8.load_slice(ft_w, a0 + j)
-            let va1 = std.simd.i16x8.load_slice(ft_w, a1 + j)
-            let t1 = std.simd.i16x8.wrapping_sub(v, vr0)
-            let t2 = std.simd.i16x8.wrapping_sub(t1, vr1)
-            let t3 = std.simd.i16x8.wrapping_add(t2, va0)
-            let res = std.simd.i16x8.wrapping_add(t3, va1)
-            std.simd.i16x8.store_slice(res, mut buf, dst_off + j)
-            j += 8u64
+            let v = std.simd.i16x16.load_slice(buf, src_off + j)
+            let vr0 = std.simd.i16x16.load_slice(ft_w, r0 + j)
+            let vr1 = std.simd.i16x16.load_slice(ft_w, r1 + j)
+            let va0 = std.simd.i16x16.load_slice(ft_w, a0 + j)
+            let va1 = std.simd.i16x16.load_slice(ft_w, a1 + j)
+            let t1 = std.simd.i16x16.wrapping_sub(v, vr0)
+            let t2 = std.simd.i16x16.wrapping_sub(t1, vr1)
+            let t3 = std.simd.i16x16.wrapping_add(t2, va0)
+            let res = std.simd.i16x16.wrapping_add(t3, va1)
+            std.simd.i16x16.store_slice(res, mut buf, dst_off + j)
+            j += 16u64
         }
     } else {
         let j: u64 = 0u64
         while j < NN_FT_OUT {
-            let v = std.simd.i16x8.load_slice(buf, src_off + j)
-            std.simd.i16x8.store_slice(v, mut buf, dst_off + j)
-            j += 8u64
+            let v = std.simd.i16x16.load_slice(buf, src_off + j)
+            std.simd.i16x16.store_slice(v, mut buf, dst_off + j)
+            j += 16u64
         }
     }
 }
@@ -461,8 +548,12 @@ pub fn acc_record_null(mut st: AccStack, ply: u64, b: Board) {
 }
 
 pub fn acc_reset_root(mut st: AccStack, net: CrimsonNet, b: Board) {
-    acc_refresh_persp(net, b, WHITE, mut st.white.slice_mut(0u64, NN_FT_OUT))
-    acc_refresh_persp(net, b, BLACK, mut st.black.slice_mut(0u64, NN_FT_OUT))
+    let fa = st.finny_acc.view_of_mut()
+    let fb = st.finny_bb.view_of_mut()
+    let ws = st.white.view_of_mut()
+    let bs = st.black.view_of_mut()
+    acc_refresh_finny_inplace(net, b, WHITE, mut fa, mut fb, mut st.finny_valid, mut ws, 0u64)
+    acc_refresh_finny_inplace(net, b, BLACK, mut fa, mut fb, mut st.finny_valid, mut bs, 0u64)
     st.computed[0] = true
 }
 
@@ -473,8 +564,12 @@ pub fn acc_ensure(mut st: AccStack, net: CrimsonNet, b: Board, ply: u64) {
         base_ply -= 1u64
     }
     if !st.computed[base_ply] {
-        acc_refresh_persp(net, b, WHITE, mut st.white.slice_mut(ply * NN_FT_OUT, (ply + 1u64) * NN_FT_OUT))
-        acc_refresh_persp(net, b, BLACK, mut st.black.slice_mut(ply * NN_FT_OUT, (ply + 1u64) * NN_FT_OUT))
+        let fa = st.finny_acc.view_of_mut()
+        let fb = st.finny_bb.view_of_mut()
+        let ws = st.white.view_of_mut()
+        let bs = st.black.view_of_mut()
+        acc_refresh_finny_inplace(net, b, WHITE, mut fa, mut fb, mut st.finny_valid, mut ws, ply * NN_FT_OUT)
+        acc_refresh_finny_inplace(net, b, BLACK, mut fa, mut fb, mut st.finny_valid, mut bs, ply * NN_FT_OUT)
         st.computed[ply] = true
         return
     }
@@ -487,7 +582,10 @@ pub fn acc_ensure(mut st: AccStack, net: CrimsonNet, b: Board, ply: u64) {
     }
 
     if need_ref_w {
-        acc_refresh_persp(net, b, WHITE, mut st.white.slice_mut(ply * NN_FT_OUT, (ply + 1u64) * NN_FT_OUT))
+        let fa = st.finny_acc.view_of_mut()
+        let fb = st.finny_bb.view_of_mut()
+        let ws = st.white.view_of_mut()
+        acc_refresh_finny_inplace(net, b, WHITE, mut fa, mut fb, mut st.finny_valid, mut ws, ply * NN_FT_OUT)
     } else {
         let ws = st.white.view_of_mut()
         for p in (base_ply + 1u64)..(ply + 1u64) {
@@ -497,7 +595,10 @@ pub fn acc_ensure(mut st: AccStack, net: CrimsonNet, b: Board, ply: u64) {
     }
 
     if need_ref_b {
-        acc_refresh_persp(net, b, BLACK, mut st.black.slice_mut(ply * NN_FT_OUT, (ply + 1u64) * NN_FT_OUT))
+        let fa = st.finny_acc.view_of_mut()
+        let fb = st.finny_bb.view_of_mut()
+        let bs = st.black.view_of_mut()
+        acc_refresh_finny_inplace(net, b, BLACK, mut fa, mut fb, mut st.finny_valid, mut bs, ply * NN_FT_OUT)
     } else {
         let bs = st.black.view_of_mut()
         for p in (base_ply + 1u64)..(ply + 1u64) {
@@ -714,7 +815,7 @@ pub fn extract_tension_features(b: Board, att: AttackTables, mut out_idx: [u8; 9
     cnt
 }
 
-// Pure NEON/AVX2 i16x8.madd wide value evaluation (ZERO act1 buffer, ZERO scalar unpacking!)
+// Pure 256-bit AVX2 / 2x-NEON i16x16.madd wide value evaluation!
 // Computes sum(clamp(stm[0..256])^2 * w0 + clamp(ntm[0..256])^2 * w1 + clamp(stm[256..512])*clamp(ntm[256..512]) * w2)
 @inline(always)
 @overflow(wrap)
@@ -725,35 +826,35 @@ fn wide_screlu_cross_madd(
     w_base: u64,
     use_cross: bool,
 ) -> i32 {
-    let vzero = std.simd.i16x8.splat(0i16)
-    let v255 = std.simd.i16x8.splat(255i16)
-    let acc0 = std.simd.i32x4.splat(0i32)
-    let acc1 = std.simd.i32x4.splat(0i32)
+    let vzero = std.simd.i16x16.splat(0i16)
+    let v255 = std.simd.i16x16.splat(255i16)
+    let acc0 = std.simd.i32x8.splat(0i32)
+    let acc1 = std.simd.i32x8.splat(0i32)
 
     let i: u64 = 0u64
     while i < NN_HALF {
-        let s = std.simd.i16x8.min(std.simd.i16x8.max(std.simd.i16x8.load_slice(stm, i), vzero), v255)
-        let n = std.simd.i16x8.min(std.simd.i16x8.max(std.simd.i16x8.load_slice(ntm, i), vzero), v255)
-        let ws = std.simd.i16x8.load_slice(out_w, w_base + i)
-        let wn = std.simd.i16x8.load_slice(out_w, w_base + NN_HALF + i)
-        // s*ws fits in i16 (255 * 127 = 32385 <= 32767); madd multiplies by s and accumulates into i32x4!
-        acc0 = std.simd.i32x4.wrapping_add(acc0, std.simd.i16x8.madd(s * ws, s))
-        acc1 = std.simd.i32x4.wrapping_add(acc1, std.simd.i16x8.madd(n * wn, n))
-        i += 8u64
+        let s = std.simd.i16x16.min(std.simd.i16x16.max(std.simd.i16x16.load_slice(stm, i), vzero), v255)
+        let n = std.simd.i16x16.min(std.simd.i16x16.max(std.simd.i16x16.load_slice(ntm, i), vzero), v255)
+        let ws = std.simd.i16x16.load_slice(out_w, w_base + i)
+        let wn = std.simd.i16x16.load_slice(out_w, w_base + NN_HALF + i)
+        // s*ws fits in i16 (255 * 127 = 32385 <= 32767); madd multiplies by s and accumulates into i32x8!
+        acc0 = std.simd.i32x8.wrapping_add(acc0, std.simd.i16x16.madd(s * ws, s))
+        acc1 = std.simd.i32x8.wrapping_add(acc1, std.simd.i16x16.madd(n * wn, n))
+        i += 16u64
     }
 
     if use_cross {
         let j: u64 = 0u64
         while j < NN_HALF {
-            let s = std.simd.i16x8.min(std.simd.i16x8.max(std.simd.i16x8.load_slice(stm, NN_HALF + j), vzero), v255)
-            let n = std.simd.i16x8.min(std.simd.i16x8.max(std.simd.i16x8.load_slice(ntm, NN_HALF + j), vzero), v255)
-            let wc = std.simd.i16x8.load_slice(out_w, w_base + 2u64 * NN_HALF + j)
-            acc0 = std.simd.i32x4.wrapping_add(acc0, std.simd.i16x8.madd(s * wc, n))
-            j += 8u64
+            let s = std.simd.i16x16.min(std.simd.i16x16.max(std.simd.i16x16.load_slice(stm, NN_HALF + j), vzero), v255)
+            let n = std.simd.i16x16.min(std.simd.i16x16.max(std.simd.i16x16.load_slice(ntm, NN_HALF + j), vzero), v255)
+            let wc = std.simd.i16x16.load_slice(out_w, w_base + 2u64 * NN_HALF + j)
+            acc0 = std.simd.i32x8.wrapping_add(acc0, std.simd.i16x16.madd(s * wc, n))
+            j += 16u64
         }
     }
 
-    std.simd.i32x4.reduce_add(std.simd.i32x4.wrapping_add(acc0, acc1))
+    std.simd.i32x8.reduce_add(std.simd.i32x8.wrapping_add(acc0, acc1))
 }
 
 @inline(always)
@@ -761,14 +862,14 @@ fn wide_screlu_cross_madd(
 fn l1_matvec_16_deep(act_stm: [u8], w: [i8], bias: [i32], mut out: [i32; 16]) {
     let j: u64 = 0u64
     while j < 16u64 {
-        let acc0 = std.simd.i32x4.splat(0i32)
-        let acc1 = std.simd.i32x4.splat(0i32)
-        let acc2 = std.simd.i32x4.splat(0i32)
-        let acc3 = std.simd.i32x4.splat(0i32)
-        let acc4 = std.simd.i32x4.splat(0i32)
-        let acc5 = std.simd.i32x4.splat(0i32)
-        let acc6 = std.simd.i32x4.splat(0i32)
-        let acc7 = std.simd.i32x4.splat(0i32)
+        let acc0 = std.simd.i32x8.splat(0i32)
+        let acc1 = std.simd.i32x8.splat(0i32)
+        let acc2 = std.simd.i32x8.splat(0i32)
+        let acc3 = std.simd.i32x8.splat(0i32)
+        let acc4 = std.simd.i32x8.splat(0i32)
+        let acc5 = std.simd.i32x8.splat(0i32)
+        let acc6 = std.simd.i32x8.splat(0i32)
+        let acc7 = std.simd.i32x8.splat(0i32)
         let r0 = j * NN_L1_DEEP
         let r1 = (j + 1u64) * NN_L1_DEEP
         let r2 = (j + 2u64) * NN_L1_DEEP
@@ -779,25 +880,25 @@ fn l1_matvec_16_deep(act_stm: [u8], w: [i8], bias: [i32], mut out: [i32; 16]) {
         let r7 = (j + 7u64) * NN_L1_DEEP
         let o: u64 = 0u64
         while o < NN_L1_DEEP {
-            let a = std.simd.u8x16.load_slice(act_stm, o)
-            acc0 = std.simd.u8x16.usdot(acc0, a, std.simd.i8x16.load_slice(w, r0 + o))
-            acc1 = std.simd.u8x16.usdot(acc1, a, std.simd.i8x16.load_slice(w, r1 + o))
-            acc2 = std.simd.u8x16.usdot(acc2, a, std.simd.i8x16.load_slice(w, r2 + o))
-            acc3 = std.simd.u8x16.usdot(acc3, a, std.simd.i8x16.load_slice(w, r3 + o))
-            acc4 = std.simd.u8x16.usdot(acc4, a, std.simd.i8x16.load_slice(w, r4 + o))
-            acc5 = std.simd.u8x16.usdot(acc5, a, std.simd.i8x16.load_slice(w, r5 + o))
-            acc6 = std.simd.u8x16.usdot(acc6, a, std.simd.i8x16.load_slice(w, r6 + o))
-            acc7 = std.simd.u8x16.usdot(acc7, a, std.simd.i8x16.load_slice(w, r7 + o))
-            o += 16u64
+            let a = std.simd.u8x32.load_slice(act_stm, o)
+            acc0 = std.simd.u8x32.usdot(acc0, a, std.simd.i8x32.load_slice(w, r0 + o))
+            acc1 = std.simd.u8x32.usdot(acc1, a, std.simd.i8x32.load_slice(w, r1 + o))
+            acc2 = std.simd.u8x32.usdot(acc2, a, std.simd.i8x32.load_slice(w, r2 + o))
+            acc3 = std.simd.u8x32.usdot(acc3, a, std.simd.i8x32.load_slice(w, r3 + o))
+            acc4 = std.simd.u8x32.usdot(acc4, a, std.simd.i8x32.load_slice(w, r4 + o))
+            acc5 = std.simd.u8x32.usdot(acc5, a, std.simd.i8x32.load_slice(w, r5 + o))
+            acc6 = std.simd.u8x32.usdot(acc6, a, std.simd.i8x32.load_slice(w, r6 + o))
+            acc7 = std.simd.u8x32.usdot(acc7, a, std.simd.i8x32.load_slice(w, r7 + o))
+            o += 32u64
         }
-        out[j] = bias[j] + std.simd.i32x4.reduce_add(acc0)
-        out[j + 1u64] = bias[j + 1u64] + std.simd.i32x4.reduce_add(acc1)
-        out[j + 2u64] = bias[j + 2u64] + std.simd.i32x4.reduce_add(acc2)
-        out[j + 3u64] = bias[j + 3u64] + std.simd.i32x4.reduce_add(acc3)
-        out[j + 4u64] = bias[j + 4u64] + std.simd.i32x4.reduce_add(acc4)
-        out[j + 5u64] = bias[j + 5u64] + std.simd.i32x4.reduce_add(acc5)
-        out[j + 6u64] = bias[j + 6u64] + std.simd.i32x4.reduce_add(acc6)
-        out[j + 7u64] = bias[j + 7u64] + std.simd.i32x4.reduce_add(acc7)
+        out[j] = bias[j] + std.simd.i32x8.reduce_add(acc0)
+        out[j + 1u64] = bias[j + 1u64] + std.simd.i32x8.reduce_add(acc1)
+        out[j + 2u64] = bias[j + 2u64] + std.simd.i32x8.reduce_add(acc2)
+        out[j + 3u64] = bias[j + 3u64] + std.simd.i32x8.reduce_add(acc3)
+        out[j + 4u64] = bias[j + 4u64] + std.simd.i32x8.reduce_add(acc4)
+        out[j + 5u64] = bias[j + 5u64] + std.simd.i32x8.reduce_add(acc5)
+        out[j + 6u64] = bias[j + 6u64] + std.simd.i32x8.reduce_add(acc6)
+        out[j + 7u64] = bias[j + 7u64] + std.simd.i32x8.reduce_add(acc7)
         j += 8u64
     }
 }

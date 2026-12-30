@@ -178,6 +178,7 @@ pub fn SearchWorker.new(thread_id: u64, flags: InsightFlags) -> SearchWorker {
 }
 
 pub fn SearchWorker.clear_heuristics(mut w: SearchWorker) {
+    w.acc.clear_finny()
     for i in 0..256u64 { w.killers[i] = MOVE_NONE }
     for i in 0..4096u64 { w.countermoves[i] = MOVE_NONE }
     for i in 0..8192u64 { w.history[i] = 0i32 }

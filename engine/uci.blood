@@ -156,6 +156,7 @@ pub fn run_uci(default_net_path: str, att: AttackTables, z: Zobrist) needs { std
                 } else {
                     net = CrimsonNet.load(val)
                 }
+                worker.acc.clear_finny()
             } else if name == "UseTension" {
                 flags.use_tension = val == "true"
                 worker.flags = flags
