@@ -25,6 +25,13 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
                 std.num.parse_u64(args[7]) ?? 0u64, args[8] == "1", if args.len() > 9u64 { args[9] } else { "-" }, att, z)
             return
         }
+        if args.len() > 5u64 && args[0] == "label" {
+            // crimson label <in> <out> <nodes> <threads> <net> [max_records] [spec]
+            run_label(args[1], args[2], std.num.parse_u64(args[3]) ?? 1000u64, std.num.parse_u64(args[4]) ?? 2u64, args[5],
+                if args.len() > 6u64 { std.num.parse_u64(args[6]) ?? 1000000000u64 } else { 1000000000u64 },
+                if args.len() > 7u64 { args[7] } else { "x_corr=0" }, att, z)
+            return
+        }
         if args.len() > 0u64 && args[0] == "perft" {
             let d = if args.len() > 1u64 { std.num.parse_u64(args[1]) ?? 5u64 } else { 5u64 }
             let b = Board.from_fen(STARTPOS_FEN, z)

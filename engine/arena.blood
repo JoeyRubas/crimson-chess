@@ -405,3 +405,97 @@ pub fn run_mine(
     }
     let _ = std.sync.Mutex.into_inner(move tuner)
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Relabelling: search every recorded position for a fixed number of nodes and write it back out with that score. Used to
+// check the teacher against real searches, and to give it real scores for the odd positions that live inside search trees.
+
+@overflow(wrap)
+fn unpack_board(rec: [u8], z: Zobrist) -> Board {
+    let b = Board.empty()
+    let occ: u64 = 0u64
+    for i in 0..8u64 { occ |= rec[i].to_u64() << (i * 8u64) }
+    let idx: u64 = 0u64
+    while occ != 0u64 && idx < 32u64 {
+        let sq = pop_lsb(mut occ)
+        let by = rec[8u64 + (idx >> 1u64)]
+        let pc = if (idx & 1u64) == 0u64 { by & 15u8 } else { by >> 4u8 }
+        board_put_piece(mut b, pc, sq, z)
+        idx += 1u64
+    }
+    b.side = rec[24]
+    if b.side == BLACK { b.hash ^= z.side }
+    b.hash ^= z.castle[0]
+    b.fullmove = 40u16
+    b.history.clear()
+    b.history.push(b.hash)
+    b
+}
+
+// crimson label <in> <out> <nodes> <threads> <net> [max_records] [spec]
+pub fn run_label(in_path: str, out_path: str, nodes: u64, threads: u64, net_path: str, limit: u64, spec: str, att: AttackTables, z: Zobrist) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
+    let data = std.sys.Fs.read(in_path) catch { _ => Vec.new<u8>() }
+    let total = std.num.min<u64>(data.len() / 52u64, limit)
+    let net = CrimsonNet.load(net_path)
+    let next = std.sync.Atomic.new<u64>(0u64)
+    let stop_flag = std.sync.Atomic.new<bool>(false)
+    let t0 = std.perf.now_ns()
+    let lim = SearchLimits.nodes(nodes)
+    let all: [u8] = data.view_of()
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<u64, std.sys.IoError>>()
+        for tid in 0..threads {
+            let t = fork {
+                let fd = std.sys.Fs.open("${out_path}.part${tid}", std.sys.OpenHow.Truncate)?
+                defer std.sys.Fs.close_quiet(move fd)
+                let w = SearchWorker.new(0u64, InsightFlags.all_on())
+                apply_params(mut w.prm, spec)
+                let tt = TranspositionTable.new(4u64)
+                let ml = MoveList.new()
+                let buf = std.bytes.Bytes.with_capacity(262144u64)
+                let n: u64 = 0u64
+                while true {
+                    let k0 = next.fetch_add(256u64, std.sync.Ordering.Relaxed)
+                    if k0 >= total { break }
+                    let k1 = std.num.min<u64>(k0 + 256u64, total)
+                    for k in k0..k1 {
+                        let rec = all[(k * 52u64)..(k * 52u64 + 52u64)]
+                        let b = unpack_board(rec, z)
+                        gen_legal_moves(b, att, false, mut ml)
+                        if ml.len == 0u64 { continue }
+                        tt.new_search()
+                        let res = search_position(mut w, mut b, lim, att, z, tt, net, stop_flag)
+                        let sc = std.num.clamp<i32>(res.score, -3000i32, 3000i32)
+                        let in_chk = b.in_check(att)
+                        let quiet = !in_chk && !move_is_capture(res.best_move) && !move_is_promo(res.best_move)
+                        buf.push_bytes(rec[0u64..28u64])
+                        buf.push_u16_le(sc.to_u16())
+                        buf.push_bytes(rec[30u64..32u64])
+                        buf.push_u16_le(res.best_move.to_u16())
+                        buf.push_byte((if quiet { 1u8 } else { 0u8 }) | (if in_chk { 2u8 } else { 0u8 }))
+                        buf.push_bytes(rec[35u64..52u64])
+                        n += 1u64
+                    }
+                    if buf.len() >= 131072u64 {
+                        std.sys.Fs.write_all(fd, buf.view_of())?
+                        buf.clear()
+                    }
+                    if tid == 0u64 && (n & 16383u64) < 256u64 {
+                        let secs = (std.perf.now_ns() - t0) / 1000000000u64
+                        let msg = "label $k1/$total ${secs}s\n"
+                        let _ = std.sys.Stdio.write_out(msg) catch { _ => () }
+                    }
+                }
+                if !buf.is_empty() { std.sys.Fs.write_all(fd, buf.view_of())? }
+                n
+            }
+            tasks.push_linear(move t)
+        }
+        std.Vec.drain_with(move tasks) { move t =>
+            let _ = std.tasks.Task.join(move t)
+        }
+    }
+    let ms = (std.perf.now_ns() - t0) / 1000000u64
+    let msg = "label done $total in ${ms}ms = ${total * 1000u64 / (ms + 1u64)}/s\n"
+    let _ = std.sys.Stdio.write_out(msg) catch { _ => () }
+}
