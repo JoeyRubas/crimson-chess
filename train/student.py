@@ -7,6 +7,9 @@ Crimson student: trains the small in-engine network on two kinds of positions at
            Only calm leaves count: a third of them sit in the middle of an exchange, and learning those made the network
            34 centipawns too optimistic in calm positions and cost 24 +/- 8 Elo. Captures are the search's job.
   raw    - leaves nobody searched: the teacher supplies the score, and says whether the position is calm.
+  facts  - what alpha-beta proved on the way: "worth at least", "at most" or "exactly" this much. They cost nothing to
+           collect. Alone, a fact only corrects the network when the network contradicts it. With teacher labels every fact
+           becomes a full target: the teacher's opinion, moved to the nearest value the search allows.
 Records are decoded on the GPU, so the loader costs no CPU time.
 """
 import argparse, glob, math, os, time
@@ -51,6 +54,11 @@ class Features:
         cp = rec[:, 28].long() | (rec[:, 29].long() << 8)
         cp = torch.where(cp >= 32768, cp - 65536, cp).float()
         return us, them, ten, bkt, cp, 0.5 * rec[:, 27].float(), (rec[:, 34] & 1).float()
+
+    @staticmethod
+    def bound(rec):
+        """1 = the true value is at most the score, 2 = at least, 3 = exactly (0 on ordinary records)."""
+        return (rec[:, 34] >> 2) & 3
 
 
 def forward(m, us, them, ten, bkt):
@@ -116,6 +124,8 @@ def main():
     ap.add_argument("--leaves", nargs="*", default=[])
     ap.add_argument("--raw", nargs="*", default=[], help="unsearched leaves, labelled by the teacher only")
     ap.add_argument("--raw-frac", type=float, default=0.3)
+    ap.add_argument("--facts", nargs="*", default=[], help="bounds proved by the search")
+    ap.add_argument("--fact-frac", type=float, default=0.3)
     ap.add_argument("--noisy-w", type=float, default=0.25, help="weight of game positions whose best move is a capture")
     ap.add_argument("--truth", default="", help="leaf records with deep-search scores, for validation only")
     ap.add_argument("--out", required=True)
@@ -135,12 +145,12 @@ def main():
     dec = Features(dev)
     ex = lambda pats: [f for p in pats for f in sorted(glob.glob(p)) if not f.endswith(".lab")]
     src = []
-    for kind, pats in (("games", a.games), ("leaves", a.leaves), ("raw", a.raw)):
+    for kind, pats in (("games", a.games), ("leaves", a.leaves), ("raw", a.raw), ("facts", a.facts)):
         parts = read(ex(pats))
         if parts:
             raw = np.concatenate([r for _, r in parts])
             lab = labels(parts) if a.teach > 0 or kind == "raw" else None
-            if kind != "games":
+            if kind in ("leaves", "raw"):
                 calm = (raw[:, 34] & 1) == 1 if kind == "leaves" else lab[:, 3].numpy() > 0.5
                 raw, lab = raw[calm], None if lab is None else lab[torch.from_numpy(calm)]
                 print(f"  {kind}: kept {calm.mean()*100:.0f}% calm positions", flush=True)
@@ -174,12 +184,19 @@ def main():
     steps = int(a.samples * 1e6 / a.bs)
     ema = None
     kinds = [k for k, _, _ in src]
-    share = {"leaves": a.leaf_frac if "leaves" in kinds else 0.0, "raw": a.raw_frac if "raw" in kinds else 0.0}
-    share["games"] = 1.0 - share["leaves"] - share["raw"]
+    share = {"leaves": a.leaf_frac if "leaves" in kinds else 0.0, "raw": a.raw_frac if "raw" in kinds else 0.0,
+             "facts": a.fact_frac if "facts" in kinds else 0.0}
+    share["games"] = 1.0 - sum(share.values())
 
-    def target(kind, cp, z, lab):
+    def target(kind, cp, z, lab, bd):
         if kind == "raw":
             return a.lam * torch.sigmoid(lab[:, 0].float()) + (1 - a.lam) * lab[:, 2].float()
+        if kind == "facts":
+            t = a.lam * torch.sigmoid(cp / K) + (1 - a.lam) * torch.sigmoid(cp / k2)
+            if lab is None:
+                return t
+            o = a.lam * torch.sigmoid(lab[:, 0].float()) + (1 - a.lam) * lab[:, 2].float()
+            return torch.where(bd == 2, torch.maximum(o, t), torch.where(bd == 1, torch.minimum(o, t), 0.5 * (o + t)))
         s = torch.sigmoid(cp / K)
         if kind == "leaves":
             z = torch.sigmoid(cp / k2)
@@ -217,7 +234,7 @@ def main():
         lr = a.lr * min(1.0, (step + 1) / 200) * (0.01 + 0.99 * 0.5 * (1 + math.cos(math.pi * step / steps)))
         for g in opt.param_groups:
             g["lr"] = lr * g["mult"]
-        fs, ts, ws = [], [], []
+        fs, ts, ws, bs = [], [], [], []
         for kind, raw, lab in src:
             n = len(raw) - (len(vg) if kind == "games" else 0)
             b = int(a.bs * share[kind])
@@ -228,15 +245,19 @@ def main():
             perms[kind] = (p, pos + b)
             us, them, ten, bkt, cp, z, q = dec(raw[j])
             fs.append((us, them, ten, bkt))
-            ts.append(target(kind, cp, z, None if lab is None else lab[j]))
+            bd = dec.bound(raw[j]) if kind == "facts" else torch.zeros_like(raw[j, 34])
+            ts.append(target(kind, cp, z, None if lab is None else lab[j], bd))
+            bs.append(bd if kind == "facts" and lab is None else torch.zeros_like(bd))
             ws.append(a.noisy_w + (1 - a.noisy_w) * q if kind == "games" else torch.ones_like(q))
         f = [torch.cat(x) for x in zip(*fs)]
-        t, w = torch.cat(ts), torch.cat(ws)
+        t, w, bd = torch.cat(ts), torch.cat(ws), torch.cat(bs)
         wide, main_v = forward(m, *f)
         loss = 0.0
         for v, c in ((main_v, 0.5), (wide, 0.5)):
             l = v * scale
-            loss = loss + c * ((0.18 * F.binary_cross_entropy_with_logits(l, t, reduction="none") + 0.5 * (torch.sigmoid(l) - t) ** 2) * w).mean()
+            p = torch.sigmoid(l)
+            live = ~(((bd == 2) & (p >= t)) | ((bd == 1) & (p <= t)))     # a bound the network already respects teaches nothing
+            loss = loss + c * ((0.18 * F.binary_cross_entropy_with_logits(l, t, reduction="none") + 0.5 * (p - t) ** 2) * w * live).mean()
         opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(base + delta, 2.0)
