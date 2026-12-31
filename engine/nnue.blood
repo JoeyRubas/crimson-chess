@@ -1430,7 +1430,7 @@ pub fn nnue_evaluate(
         return EvalOutput {
             score: std.num.clamp<i32>(deep_evaluate(net.deep, stm, ntm, out_bucket, tm.0, tm.1), -SCORE_MATE_IN_MAX + 200i32, SCORE_MATE_IN_MAX - 200i32),
             volatility: 60i32,
-            tempo: 0i32,
+            extra: 0i32,
         }
     }
     let half = net.ft_out >> 1u64
@@ -1477,7 +1477,7 @@ pub fn nnue_evaluate(
         return EvalOutput {
             score: if net.grid.loaded { q & -2i32 } else { q },
             volatility: 60i32,
-            tempo: 0i32,
+            extra: 0i32,
         }
     }
 
@@ -1575,7 +1575,7 @@ pub fn nnue_evaluate(
         return EvalOutput {
             score: std.num.clamp<i32>(raw_cp + deep_cp + online_adj, -SCORE_MATE_IN_MAX + 200i32, SCORE_MATE_IN_MAX - 200i32),
             volatility: vol_cp,
-            tempo: 0i32,
+            extra: 0i32,
         }
     }
 
@@ -1668,7 +1668,7 @@ pub fn nnue_evaluate(
     EvalOutput {
         score: if !net.grid.loaded { full } else if asked { full | 1i32 } else { full & -2i32 },
         volatility: vol_cp,
-        tempo: 0i32,
+        extra: if asked { deep_cp } else { 0i32 },
     }
 }
 

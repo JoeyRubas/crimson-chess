@@ -49,7 +49,7 @@ pub fn SearchLimits.nodes(n: u64) -> SearchLimits {
 // How much of the clock one move may use: (aim, ceiling). Units are whatever the clock counts: milliseconds in a real
 // game, nodes in the laboratory, where games under a clock stay repeatable and do not care how busy the machine is.
 @overflow(wrap)
-pub fn allot(prm: [i32; 135], avail: u64, inc: u64, movestogo: u64) -> (u64, u64) {
+pub fn allot(prm: [i32; 136], avail: u64, inc: u64, movestogo: u64) -> (u64, u64) {
     let base = (if movestogo > 0u64 { avail / (movestogo + 1u64) } else { (avail * 10u64) / prm[P_TM_DIV].to_u64() }) + (inc * prm[P_TM_INC].to_u64()) / 100u64
     let soft = std.num.min<u64>(base, avail / 3u64 + 1u64)
     let hard = std.num.min<u64>((base * prm[P_TM_HARD].to_u64()) / 100u64, (avail * 4u64) / 5u64 + 1u64)
@@ -86,7 +86,7 @@ pub struct SearchWorker {
     pub flags: InsightFlags,
     pub thread_id: u64,
     pub tb_hits: u64,                   // answers taken from the endgame tables in this search
-    pub prm: [i32; 135],
+    pub prm: [i32; 136],
 
     pub acc: AccStack,
     pub tiny: Vec<i16>,                 // the tiny network's accumulators, both sides, every ply
@@ -103,6 +103,7 @@ pub struct SearchWorker {
     pub ss_hidx: [u64; 144],            // butterfly index of the quiet move made at this ply
     pub excluded: [u32; 130],
     pub ss_red: [i32; 144],             // plies taken off the move made at this ply
+    pub ss_extra: [i32; 144],           // what the deeper layers of the network added at this ply, or what was inherited
     pub ss_heat: [i32; 144],            // temperature of the position at this ply, relative to lukewarm
     pub hot: bool,                      // some rule wants the temperature at every node; otherwise only the null move asks
     pub ten_key: u64,                   // whose attack summary the next field holds
@@ -185,6 +186,7 @@ pub fn SearchWorker.new(thread_id: u64, flags: InsightFlags) -> SearchWorker {
         ss_hidx: [NO_HIDX; 144],
         excluded: [MOVE_NONE; 130],
         ss_red: [0i32; 144],
+        ss_extra: [0i32; 144],
         ss_heat: [0i32; 144],
         hot: false,
         ten_key: 0u64,
@@ -968,7 +970,19 @@ fn qsearch(
         }
         let corr = correction(w, b, sp)
         let qtop = if w.prm[P_X_QPLY] > 0i32 && qply >= w.prm[P_X_QPLY] { 0i32 } else { w.prm[P_X_QTOP] }
-        raw_eval = if known { ttp.static_eval } else { eval_pos(mut w, b, ply, att, net, qtop > 0i32, beta - corr, if qtop > 1i32 { qtop } else { 0i32 }, 0i32).score }
+        let inh = if w.prm[P_X_INH] == 0i32 { 0i32 } else { -(w.ss_extra[sp - 1u64] * w.prm[P_X_INH]) / 1024i32 }
+        if known {
+            raw_eval = ttp.static_eval
+        } else {
+            let e = eval_pos(mut w, b, ply, att, net, qtop > 0i32, beta - corr - inh, if qtop > 1i32 { qtop } else { 0i32 }, 0i32)
+            raw_eval = e.score
+            if (raw_eval & 1i32) == 1i32 { w.ss_extra[sp] = e.extra }
+        }
+        if (raw_eval & 1i32) == 0i32 {
+            // The deeper layers were not asked here: what they thought a move ago still mostly holds.
+            w.ss_extra[sp] = inh
+            corr += inh
+        } else if known { w.ss_extra[sp] = inh }
         if w.nodes >= w.leaf_next && !ttp.hit { sample_leaf(mut w, b, att, raw_eval, ply, true) }
         let ev = adjust_eval(raw_eval, corr, b.halfmove)
         w.ss_eval[sp] = ev
@@ -987,6 +1001,7 @@ fn qsearch(
         fut_base = ev + w.prm[P_QS_FUT]
     } else {
         w.ss_eval[sp] = SCORE_NONE
+        w.ss_extra[sp] = -w.ss_extra[sp - 1u64]
     }
 
     gen_moves(b, att, if in_chk { GEN_ALL } else { GEN_NOISY }, mut w.move_lists[ply])
@@ -1161,6 +1176,7 @@ fn alphabeta(
     let heat: i32 = 0i32
     if in_chk {
         w.ss_eval[sp] = SCORE_NONE
+        w.ss_extra[sp] = -w.ss_extra[sp - 1u64]
     } else if has_excl {
         ev = w.ss_eval[sp]
         est = ev
@@ -1189,7 +1205,16 @@ fn alphabeta(
                 return beta + ((mid - beta) * w.prm[P_RFP_BLEND]) / 1024i32
             }
         }
-        raw_eval = if known { ttp.static_eval } else { eval_pos(mut w, b, ply, att, net, true, beta - corr, 0i32, gap).score }
+        let inh = if w.prm[P_X_INH] == 0i32 { 0i32 } else { -(w.ss_extra[sp - 1u64] * w.prm[P_X_INH]) / 1024i32 }
+        w.ss_extra[sp] = inh
+        if known {
+            raw_eval = ttp.static_eval
+        } else {
+            let e = eval_pos(mut w, b, ply, att, net, true, beta - corr, 0i32, gap)
+            raw_eval = e.score
+            if (raw_eval & 1i32) == 1i32 { w.ss_extra[sp] = e.extra }
+        }
+        if (raw_eval & 1i32) == 0i32 { corr += inh }
         if w.nodes >= w.leaf_next && !ttp.hit { sample_leaf(mut w, b, att, raw_eval, ply, false) }
         ev = adjust_eval(raw_eval, corr, b.halfmove)
         w.ss_eval[sp] = ev
@@ -1777,6 +1802,7 @@ pub fn search_position(
         w.ss_cont[i] = NO_CONT
         w.ss_hidx[i] = NO_HIDX
         w.ss_red[i] = 0i32
+        w.ss_extra[i] = 0i32
         w.cut_cnt[i] = 0i32
     }
     for i in 0..16384u64 { w.low_hist[i] = 0i16 }

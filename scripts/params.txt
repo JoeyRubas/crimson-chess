@@ -135,3 +135,4 @@ x_mtop               0    -1  2000    0     # the main search asks the attack la
 x_tb                 0     0     7    0     # ask the endgame tables when this many pieces or fewer are left (set by SyzygyPath; 0 = never)
 x_mdep               0     0    40    0     # ... and only with at least this much depth left
 x_qply               0     0    40    0     # quiescence asks the full network only in its first so many plies (0 = at every ply)
+x_inh                0     0  1024    0     # where the deeper layers are not asked, add this share (1024ths) of what they said about the position a move earlier
