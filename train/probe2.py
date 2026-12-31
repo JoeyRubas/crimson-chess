@@ -11,13 +11,14 @@ from train_crimson import CrimsonNetV6
 from student import Features, REC
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--net", default="weights/e2.pt")
+ap.add_argument("--net", default="weights/s7.pt")
 ap.add_argument("--data", nargs="+", default=["data/l2/calmB.0", "data/l2/calmB.1", "data/l3/rawC.0"])
 ap.add_argument("--truth", default="data/l1/truth.bin")
 ap.add_argument("--n", type=int, default=6000000)
 ap.add_argument("--steps", type=int, default=2500)
 ap.add_argument("--bs", type=int, default=16384)
 ap.add_argument("--only", default="")
+ap.add_argument("--lam", type=float, default=0.55, help="the target is the one the network was trained on: search score blended with the expected result")
 p = ap.parse_args()
 dev = torch.device("cuda" if torch.cuda.is_available() else "mps")
 torch.manual_seed(0)
@@ -201,6 +202,8 @@ class FieldSum(nn.Module):
         h = (f * s.v[tok, sq]).sum(1)
         return s.o(torch.relu(s.c(h if x is None else torch.cat([h, x], 1))))[:, 0]
 
+def blend(L): return p.lam * torch.sigmoid(L[:, 0].float()) + (1 - p.lam) * L[:, 2].float()
+
 def run2(name, net, feed, steps, bs, lr=3e-3):
     if p.only and name.split()[0].rstrip(":") not in p.only.split(","): return
     opt = torch.optim.AdamW(net.parameters(), lr=lr, weight_decay=1e-3); t0 = time.time()
@@ -208,18 +211,20 @@ def run2(name, net, feed, steps, bs, lr=3e-3):
         for g in opt.param_groups: g["lr"] = lr * min(1, (st + 1) / 100) * 0.5 * (1 + np.cos(np.pi * st / steps))
         j = torch.randint(0, len(rec), (bs,), device=dev); S = student(rec[j])
         f = feed(FT_[j].long(), FM[j], FE[j], S)
-        T = torch.sigmoid(lab[j, 0].float()); v = S[1] + f
+        T = blend(lab[j]); v = S[1] + f
         loss = 0.18 * F.binary_cross_entropy_with_logits(v, T) + 0.5 * ((torch.sigmoid(v) - T) ** 2).mean()
         opt.zero_grad(); loss.backward(); opt.step()
     a = np.zeros(4)
     with torch.no_grad():
         for i in range(0, len(trec), 8192):
             z = slice(i, i + 8192); S = student(trec[z]); f = feed(TT_[z].long(), TM[z], TE[z], S)
-            t, T = torch.sigmoid(S[4] / 200), torch.sigmoid(tlab[z, 0].float())
+            t, T = torch.sigmoid(S[4] / 200), blend(tlab[z])
             a += [((torch.sigmoid(q) - y) ** 2).sum().item() for y in (t, T) for q in (S[1], S[1] + f)]
     a /= len(trec); print(f"{name:62s} {sum(x.numel() for x in net.parameters())/1e3:6.0f}k  against deep search {a[0]:.5f} -> {a[1]:.5f} ({a[1]/a[0]-1:+.1%})   to teacher {a[2]:.5f} -> {a[3]:.5f} ({a[3]/a[2]-1:+.1%})   {time.time()-t0:.0f}s", flush=True)
 
 S, B = p.steps, p.bs
+one = lambda s: torch.cat([s[1].unsqueeze(1) / 2, F.one_hot(s[3], 8).float()], 1)
+n = Slow(9).to(dev); run2("control: may only rescale the output", n, lambda t, m, e, s: n(one(s)), S, B)
 X = lambda s: torch.cat([s[0], s[2], s[1].unsqueeze(1) / 2, F.one_hot(s[3], 8).float()], 1); nx = 768 + 96 + 9
 bag = lambda e: torch.where(e < 0, 9216, e.long())
 n = Slow(nx, 32).to(dev); run2("depth: 32 neurons on the network's own", n, lambda t, m, e, s: n(X(s)), S, B)
