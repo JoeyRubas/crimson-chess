@@ -1405,6 +1405,7 @@ pub fn nnue_evaluate(
     flags: InsightFlags,
     online_w: [f32],
     mut z2_out: [f32],
+    mut field: [i8],
     need_aux: bool,
 ) -> EvalOutput {
     let stm = if b.side == WHITE { acc_w } else { acc_b }
@@ -1627,15 +1628,7 @@ pub fn nnue_evaluate(
     }
     let deep_cp = (deep_sum * 400i32) / 32640i32
     if net.grid.loaded {
-        idx = 0u64
-        while idx < 256u64 {
-            let na = std.simd.i16x16.to_array(std.simd.i16x16.min(std.simd.i16x16.max(std.simd.i16x16.load_slice(ntm, idx), vzero), v255))
-            for k in 0..16u64 {
-                act_stm[256u64 + idx + k] = (na[k] >> 1i16).to_i8()
-            }
-            idx += 16u64
-        }
-        deep_cp += grid_evaluate(net.grid, b, att, act_stm, z2, out_bucket)
+        deep_cp += grid_evaluate(net.grid, b, att, stm, ntm, z2, out_bucket, mut field)
     }
     if flags.use_online_adapt {
         online_adj = std.num.clamp<i32>(acc_f.to_i32(), -120i32, 120i32)

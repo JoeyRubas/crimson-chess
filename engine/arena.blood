@@ -694,12 +694,14 @@ pub fn run_evals(in_path: str, out_path: str, net_path: str, count: u64, tempo: 
         out.push_u16_le(v.to_u16())
     }
     write_file(out_path, out) catch { _ => () }
-    // Speed of the evaluation alone, on warm accumulators.
+    // Speed of the evaluation alone, on warm accumulators: the quick output, then the full one.
     let b = unpack_board(all[0u64..52u64], z)
     acc_reset_root(mut w.acc, net, b)
-    let t0 = std.perf.now_ns()
     let s: i32 = 0i32
-    for i in 0..1000000u64 { s += eval_pos(mut w, b, 0u64, att, net, (i & 1u64) == 7u64).score }
-    let ns = std.perf.now_ns() - t0
-    let _ = std.sys.Stdio.write_out("version ${net.version}: $n evals written, ${ns / 1000000u64} ns per evaluation (qsearch path), ${s.black_box() & 1i32}\n") catch { _ => () }
+    let t0 = std.perf.now_ns()
+    for _ in 0..500000u64 { s += eval_pos(mut w, b, 0u64, att, net, false).score }
+    let t1 = std.perf.now_ns()
+    for _ in 0..500000u64 { s += eval_pos(mut w, b, 0u64, att, net, true).score }
+    let t2 = std.perf.now_ns()
+    let _ = std.sys.Stdio.write_out("version ${net.version}: $n evals written, ${(t1 - t0) / 500000u64} ns quick, ${(t2 - t1) / 500000u64} ns full, ${s.black_box() & 1i32}\n") catch { _ => () }
 }

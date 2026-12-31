@@ -134,7 +134,7 @@ class Grid(torch.nn.Module):
         self.cb = torch.nn.Parameter(torch.zeros(8, hid))
         self.o = torch.nn.Parameter(torch.zeros(8, hid))
         self.lin = torch.nn.Parameter(torch.zeros(8, self.n))
-        self.register_buffer("sq", torch.arange(64))
+        self.register_buffer("sq", torch.arange(64), persistent=False)
 
     def limit(self):
         self.u.clamp_(-3.9, 3.9); self.b.clamp_(-3.9, 3.9); self.v.clamp_(-1.98, 1.98); self.a.clamp_(-1.98, 1.98)

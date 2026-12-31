@@ -127,6 +127,7 @@ pub struct SearchWorker {
 
     pub online_w: Vec<f32>,
     pub latent_stack: Vec<f32>,
+    pub field: Vec<i8>,                 // scratch for the attack layer: 64 bytes per square
     pub latent_valid: [bool; 128],
 
     // Leaf sampler: keeps a random subset of the positions the network is actually asked about, so a teacher can
@@ -203,6 +204,7 @@ pub fn SearchWorker.new(thread_id: u64, flags: InsightFlags) -> SearchWorker {
         ln_tab,
         online_w: Vec.filled<f32>(2u64 * NN_MAX_LATENT, 0.0f32),
         latent_stack: Vec.filled<f32>((MAX_PLY + 2u64) * NN_MAX_LATENT, 0.0f32),
+        field: Vec.filled<i8>(4096u64, 0i8),
         latent_valid: [false; 128],
         leaf_gap: 0u64,
         leaf_next: std.u64.MAX,
@@ -259,6 +261,7 @@ pub fn eval_pos(mut w: SearchWorker, b: Board, ply: u64, att: AttackTables, net:
             w.flags,
             w.online_w.view_of()[o_off..(o_off + NN_MAX_LATENT)],
             mut w.latent_stack.slice_mut(z_off, z_off + NN_MAX_LATENT),
+            mut w.field.slice_mut(0u64, 4096u64),
             need_aux,
         )
     } else {
