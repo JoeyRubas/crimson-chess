@@ -128,10 +128,10 @@ x_rfppv              1     0     1    0     # allow reverse futility on nodes th
 x_audit              0     0 65536    0     # look behind one pruning decision in this many and write down whether it was right
 x_trial              0     0 65536    0     # randomised trial: one late move in this many is searched to full depth whatever the rules say
 x_path               0     0  1    0     # sampled leaves carry the evaluations of the four positions before them
-x_qtop               0     0  1000    0     # quiescence asks the full network: 0 never, 1 always, more = only when the quick answer is this close to the window
+x_qtop               60     0  1000    0     # quiescence asks the full network: 0 never, 1 always, more = only when the quick answer is this close to the window
 tn_main              0     0  2000    0     # the tiny network settles a main-search node alone when it is this far outside the window (0 = off)
 tn_qs                0     0  2000    0     # ... a quiescence node
-x_mtop               0    -1  2000    0     # the main search asks the attack layer only when the cheap score is this close to the window, plus 64 per ply of depth (0 = always, -1 = never)
+x_mtop               -1    -1  2000    0     # the main search asks the attack layer only when the cheap score is this close to the window, plus 64 per ply of depth (0 = always, -1 = never)
 x_tb                 0     0     7    0     # ask the endgame tables when this many pieces or fewer are left (set by SyzygyPath; 0 = never)
 x_mdep               0     0    40    0     # ... and only with at least this much depth left
 x_qply               0     0    40    0     # quiescence asks the full network only in its first so many plies (0 = at every ply)

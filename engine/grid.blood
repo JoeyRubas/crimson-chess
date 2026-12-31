@@ -195,6 +195,21 @@ pub fn pack256(mut act: [u8; 512], at: u64, acc: [i16]) {
     }
 }
 
+// The same for running sums that are already at half scale.
+@inline(always)
+@overflow(wrap)
+pub fn pack_half(mut act: [u8; 512], at: u64, acc: [i16]) {
+    let lo = std.simd.i16x16.splat(0i16)
+    let hi = std.simd.i16x16.splat(127i16)
+    let i: u64 = 0u64
+    while i < 256u64 {
+        let x = std.simd.i16x16.min(std.simd.i16x16.max(ld(acc, i), lo), hi)
+        let y = std.simd.i16x16.min(std.simd.i16x16.max(ld(acc, i + 16u64), lo), hi)
+        std.simd.i16x16.store(x | (y << std.simd.i16x16.splat(8i16)), mut act, at + i)
+        i += 32u64
+    }
+}
+
 // The correction in centipawns for the side to move. sets: from attack_summary; act: both sides' activations, packed;
 // z0, z1: the 16 hidden units (0..127).
 @inline(never)

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Crimson Chess — Wi-Fi / LAN-Only Web Arena & Play Server.
-- Play against Crimson (pure Blood NNUE) with live eval, depth, NPS, PV, and 5-insight toggles.
+- Play against Crimson (pure Blood NNUE) with live eval, depth, NPS and PV.
 - Watch live matches: Crimson vs Stockfish gradations (1600 Elo -> 3622 CCRL SF17.1).
 - Replay recorded benchmark PGNs.
 Strictly restricted to local loopback / private Wi-Fi LAN addresses.
@@ -28,6 +28,7 @@ SF8_BIN = os.path.join(ROOT, ".bench", "engines", "sf8")
 SF11_BIN = os.path.join(ROOT, ".bench", "engines", "sf11")
 SF17_BIN = os.path.join(ROOT, ".bench", "engines", "sf17")
 SF17_SMALL_NET = os.path.join(ROOT, ".bench", "engines", "nn-37f18f62d772.nnue")
+SYZYGY_DIR = os.path.join(ROOT, ".bench", "syzygy")
 UHO_BOOK = os.path.join(ROOT, ".bench", "books", "uho_25k.epd")
 PGN_DIR = os.path.join(ROOT, ".bench", "logs")
 WEB_INDEX = os.path.join(os.path.dirname(os.path.abspath(__file__)), "index.html")
@@ -125,15 +126,13 @@ def score_to_white_cp(score: chess.engine.PovScore):
     return int(cp), f"{cp / 100.0:+.2f}"
 
 
-def open_crimson(net_path: str, insights: dict | None = None):
+def open_crimson(net_path: str):
     eng = chess.engine.SimpleEngine.popen_uci(CRIMSON_BIN)
     cfg = {"Hash": 64, "Threads": 1}
     if net_path:
         cfg["EvalFile"] = net_path
-    if insights:
-        for key in ("UseTension", "UseVolatility", "UseOnlineAdapt", "UsePolicyHead", "UseCrossBilinear"):
-            if key in insights:
-                cfg[key] = bool(insights[key])
+    if os.path.isdir(SYZYGY_DIR):
+        cfg["SyzygyPath"] = SYZYGY_DIR
     eng.configure(cfg)
     return eng
 
@@ -203,13 +202,6 @@ class PlaySession:
         self.human_color = chess.WHITE
         self.movetime_ms = 500
         self.net_id = ""
-        self.insights = {
-            "UseTension": True,
-            "UseVolatility": True,
-            "UseOnlineAdapt": True,
-            "UsePolicyHead": True,
-            "UseCrossBilinear": True,
-        }
         self.moves = []  # list of dicts per ply
         self.last_telemetry = {"cp": 0, "eval_str": "0.00", "depth": 0, "nps": 0, "pv": ""}
 
@@ -236,7 +228,6 @@ class PlaySession:
             "telemetry": self.last_telemetry,
             "net_id": self.net_id,
             "movetime_ms": self.movetime_ms,
-            "insights": self.insights,
         }
 
     def _apply_engine_reply_unlocked(self):
@@ -244,7 +235,7 @@ class PlaySession:
         if over or self.board.turn == self.human_color:
             return
         net_path = resolve_net_path(self.net_id)
-        eng = open_crimson(net_path, self.insights)
+        eng = open_crimson(net_path)
         try:
             res = engine_move(eng, self.board, self.movetime_ms)
             mv = res["move"]
@@ -277,27 +268,23 @@ class PlaySession:
             except Exception:
                 pass
 
-    def new_game(self, human_color: str, net_id: str, movetime_ms: int, insights: dict | None, fen: str = ""):
+    def new_game(self, human_color: str, net_id: str, movetime_ms: int, fen: str = ""):
         with self.lock:
             self.start_fen = fen.strip() if fen.strip() else chess.STARTING_FEN
             self.board = chess.Board(self.start_fen)
             self.human_color = chess.WHITE if human_color == "white" else chess.BLACK
             self.net_id = net_id or (list_nets()[0]["id"])
             self.movetime_ms = max(100, min(int(movetime_ms), 5000))
-            if insights:
-                self.insights.update(insights)
             self.moves = []
             self.last_telemetry = {"cp": 0, "eval_str": "0.00", "depth": 0, "nps": 0, "pv": ""}
             if self.board.turn != self.human_color:
                 self._apply_engine_reply_unlocked()
             return self._state_unlocked()
 
-    def play_human_move(self, uci: str, movetime_ms: int | None = None, insights: dict | None = None):
+    def play_human_move(self, uci: str, movetime_ms: int | None = None):
         with self.lock:
             if movetime_ms is not None:
                 self.movetime_ms = max(100, min(int(movetime_ms), 5000))
-            if insights:
-                self.insights.update(insights)
             mv = chess.Move.from_uci(uci)
             if mv not in self.board.legal_moves:
                 return {"error": f"Illegal move: {uci}", **self._state_unlocked()}
@@ -341,7 +328,7 @@ class PlaySession:
             _, _, over = board_status(self.board)
             if over:
                 return {"hint": None}
-            eng = open_crimson(resolve_net_path(self.net_id), self.insights)
+            eng = open_crimson(resolve_net_path(self.net_id))
             try:
                 res = engine_move(eng, self.board, min(self.movetime_ms, 800))
                 mv = res["move"]
@@ -395,7 +382,7 @@ class WatchArena:
                 self.paused = not self.paused
             return self._state_unlocked()
 
-    def start(self, opp_id: str, crimson_color: str, movetime_ms: int, net_id: str, opening: str, insights: dict | None):
+    def start(self, opp_id: str, crimson_color: str, movetime_ms: int, net_id: str, opening: str):
         self.stop()
         self.stop_event.clear()
         start_fen = random_uho_fen() if opening == "uho" else chess.STARTING_FEN
@@ -427,7 +414,7 @@ class WatchArena:
             eng_c = None
             eng_o = None
             try:
-                eng_c = open_crimson(net_path, insights)
+                eng_c = open_crimson(net_path)
                 eng_o, _ = open_opponent(opp_id)
                 while not self.stop_event.is_set():
                     with self.lock:
@@ -718,7 +705,6 @@ class Handler(BaseHTTPRequestHandler):
                 body.get("human_color", "white"),
                 body.get("net_id", ""),
                 int(body.get("movetime_ms", 500)),
-                body.get("insights"),
                 body.get("fen", ""),
             )
             self._send_json(st)
@@ -728,7 +714,6 @@ class Handler(BaseHTTPRequestHandler):
             st = PLAY.play_human_move(
                 body.get("uci", ""),
                 body.get("movetime_ms"),
-                body.get("insights"),
             )
             self._send_json(st)
             return
@@ -748,7 +733,6 @@ class Handler(BaseHTTPRequestHandler):
                 int(body.get("movetime_ms", 400)),
                 body.get("net_id", ""),
                 body.get("opening", "startpos"),
-                body.get("insights"),
             )
             self._send_json(st)
             return

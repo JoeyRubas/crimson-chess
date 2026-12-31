@@ -343,21 +343,6 @@
   }
   .mv-cell:hover { background: var(--panel-2); }
   .mv-cell.active { background: var(--accent-soft); color: #fff; font-weight: 600; }
-  .insights {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 8px 12px;
-    margin-top: 8px;
-    font-size: 12px;
-    color: var(--muted);
-  }
-  .insights label {
-    flex-direction: row;
-    align-items: center;
-    gap: 5px;
-    cursor: pointer;
-    color: var(--text);
-  }
   .promo-modal {
     position: absolute;
     inset: 0;
@@ -452,13 +437,6 @@
         <label>Crimson Weights
           <select id="playNet"></select>
         </label>
-      </div>
-      <div class="insights" id="playInsights">
-        <label><input type="checkbox" data-k="UseTension" checked /> Tension</label>
-        <label><input type="checkbox" data-k="UseVolatility" checked /> Volatility</label>
-        <label><input type="checkbox" data-k="UseOnlineAdapt" checked /> Online Adapt</label>
-        <label><input type="checkbox" data-k="UsePolicyHead" checked /> Policy</label>
-        <label><input type="checkbox" data-k="UseCrossBilinear" checked /> Cross-Bilinear</label>
       </div>
       <div class="btn-row">
         <button class="btn primary" id="newPlayBtn">New Game</button>
@@ -587,14 +565,6 @@ function activeState() {
   if (mode === "play") return playState;
   if (mode === "watch") return watchState;
   return pgnState;
-}
-
-function getInsights() {
-  const obj = {};
-  document.querySelectorAll("#playInsights input[type=checkbox]").forEach(el => {
-    obj[el.dataset.k] = el.checked;
-  });
-  return obj;
 }
 
 function parseBoard(fen) {
@@ -834,7 +804,6 @@ async function submitHumanMove(uci) {
     playState = await api("/api/play/move", {
       uci,
       movetime_ms: parseInt(document.getElementById("playTime").value, 10),
-      insights: getInsights(),
     });
     viewPly = null;
   } finally {
@@ -856,7 +825,6 @@ async function startPlayGame() {
       human_color: col,
       net_id: document.getElementById("playNet").value,
       movetime_ms: parseInt(document.getElementById("playTime").value, 10),
-      insights: getInsights(),
     });
   } finally {
     busy = false;
@@ -982,7 +950,6 @@ async function init() {
       movetime_ms: parseInt(document.getElementById("watchTime").value, 10),
       net_id: document.getElementById("watchNet").value,
       opening: document.getElementById("watchOpening").value,
-      insights: getInsights(),
     });
     renderBoard();
     if (!watchTimer) watchTimer = setInterval(pollWatch, 300);
