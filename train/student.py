@@ -61,6 +61,34 @@ class Features:
         return (rec[:, 34] >> 2) & 3
 
 
+class Skeleton(torch.nn.Module):
+    """The slow half of the network (Born-Oppenheimer): it sees nothing but the pawns, and writes a correction to the output
+    layer of the fast half. During a search the pawns hardly ever change, so the engine computes this once per pawn
+    structure, keeps the resulting 768 weights, and pays nothing for them at each evaluation."""
+    def __init__(self, emb=64, hid=128, loops=1, n_out=768):
+        super().__init__()
+        self.e = torch.nn.Embedding(2 * 128 + 1, emb, padding_idx=256)       # (whose frame, whose pawn, square)
+        self.b = torch.nn.Parameter(torch.zeros(2 * emb))
+        self.up = torch.nn.Linear(2 * emb, hid)
+        self.mix = torch.nn.Linear(hid, hid)
+        self.out = torch.nn.Linear(hid, n_out + 1)
+        self.loops = loops
+        torch.nn.init.normal_(self.e.weight, 0, 0.1)
+        torch.nn.init.zeros_(self.out.weight); torch.nn.init.zeros_(self.out.bias)
+
+    def forward(self, us, them, pad):
+        def frame(x, k):
+            f = x % 768
+            pc = f // 64
+            idx = torch.where(x >= pad, 256, torch.where(pc == 0, k * 128 + f % 64, torch.where(pc == 6, k * 128 + 64 + f % 64, 256)))
+            return F.embedding_bag(idx, self.e.weight, mode="sum", padding_idx=256)
+        h = torch.cat([frame(us, 0), frame(them, 1)], 1) + self.b
+        h = torch.relu(self.up(torch.relu(h)))
+        for _ in range(self.loops):
+            h = h + torch.relu(self.mix(h))
+        return self.out(h)
+
+
 def forward(m, us, them, ten, bkt):
     """Same numbers as CrimsonNetV6.forward for the two value outputs, with the factorised table folded once per step."""
     W = m.ft_shared.weight[:FT_SHARED].repeat(m.ft_buckets, 1) + m.ft_delta.weight[:m.ft_in]
@@ -71,6 +99,9 @@ def forward(m, us, them, ten, bkt):
     act = torch.cat([a[:, :h] ** 2, b[:, :h] ** 2, a[:, h:] * b[:, h:]], 1)
     ow, tw = m.out_shared + m.out_delta, m.ten_val_shared + m.ten_val_delta
     wide = (act * ow[bkt]).sum(1) + m.out_b[bkt] + (ten * tw[bkt]).sum(1)
+    if m.slow is not None:
+        g = m.slow(us, them, m.ft_in)
+        wide = wide + (act * g[:, :-1]).sum(1) + g[:, -1]
     z = (F.linear(a[:, :h], m.l1_w, m.l1_b) + ten @ m.tension_l2_w).clamp(0.0, 1.0)
     return wide, wide + (z * (m.deep_val_shared + m.deep_val_delta)[bkt]).sum(1)
 
@@ -139,6 +170,8 @@ def main():
     ap.add_argument("--delta-wd", type=float, default=0.2)
     ap.add_argument("--resume", default="")
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--slow", default="", help="emb,hid,loops of the pawn-skeleton network that writes the output layer (empty: none)")
+    ap.add_argument("--slow-lr", type=float, default=2.0)
     a = ap.parse_args()
     torch.manual_seed(a.seed)
     dev = torch.device("cuda" if torch.cuda.is_available() else "mps")
@@ -170,15 +203,22 @@ def main():
     vt = torch.from_numpy(np.concatenate([r for _, r in read(sorted(glob.glob(a.truth)))])).to(dev) if a.truth else None
 
     m = CrimsonNetV6(ft_buckets=16, ft_out=512, pol_r4=True).to(dev)
+    m.slow = None
     if a.resume.endswith(".cnn"):
         load_cnn(m, a.resume)
-    elif a.resume:
-        m.load_state_dict(torch.load(a.resume, map_location=dev, weights_only=True))
+    sd = torch.load(a.resume, map_location=dev, weights_only=True) if a.resume.endswith(".pt") else None
+    if a.slow:
+        m.slow = Skeleton(*map(int, a.slow.split(","))).to(dev)
+    if sd is not None:
+        print("  resumed:", m.load_state_dict(sd, strict=False), flush=True)
     delta = [m.ft_delta.weight, m.out_delta, m.ten_val_delta, m.deep_val_delta]
     ids = {id(p) for p in delta}
+    slow = list(m.slow.parameters()) if m.slow is not None else []
+    ids |= {id(p) for p in slow}
     dead = {id(p) for n, p in m.named_parameters() if n.startswith(("vol", "pol"))}
     base = [p for p in m.parameters() if id(p) not in ids and id(p) not in dead]
-    opt = torch.optim.AdamW([{"params": base, "weight_decay": 0.01, "mult": 1.0}, {"params": delta, "weight_decay": a.delta_wd, "mult": a.delta_lr}],
+    opt = torch.optim.AdamW([{"params": base, "weight_decay": 0.01, "mult": 1.0}, {"params": delta, "weight_decay": a.delta_wd, "mult": a.delta_lr}]
+                            + ([{"params": slow, "weight_decay": 0.01, "mult": a.slow_lr}] if slow else []),
                             lr=a.lr, betas=(0.9, 0.999), fused=True)
     scale = EVAL_SCALE / K
     steps = int(a.samples * 1e6 / a.bs)
@@ -260,7 +300,7 @@ def main():
             loss = loss + c * ((0.18 * F.binary_cross_entropy_with_logits(l, t, reduction="none") + 0.5 * (p - t) ** 2) * w * live).mean()
         opt.zero_grad(set_to_none=True)
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(base + delta, 2.0)
+        torch.nn.utils.clip_grad_norm_(base + delta + slow, 2.0)
         opt.step()
         m.clamp_weights_()
         run += loss.detach()
@@ -281,8 +321,8 @@ def main():
         m.load_state_dict(dict(zip(m.state_dict().keys(), ema)))
         print(f"final raw: {raw_v}\nfinal ema: {validate()}", flush=True)
         del keep
-    m.export_cnn(a.out)
     torch.save(m.state_dict(), a.out.replace(".cnn", ".pt"))
+    m.export_cnn(a.out)
 
 
 if __name__ == "__main__":
