@@ -32,7 +32,8 @@ struct Budget {
 
 fn parse_budget(s: str, soft: bool) -> Budget {
     if s.starts_with("t") {
-        let parts = s[1u64..s.len()].split("+")
+        let clock: str = s[1u64..s.len()].clone()
+        let parts = clock.split("+")
         let inc = if parts.len() == 2u64 { std.num.parse_u64(parts[1]) ?? 0u64 } else { 0u64 }
         return Budget { bank: (std.num.parse_u64(parts[0]) ?? 1000u64) * 1000u64, inc: inc * 1000u64, real: true, fixed: SearchLimits.nodes(5000u64) }
     }
