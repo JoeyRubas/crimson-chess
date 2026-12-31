@@ -3,7 +3,7 @@ namespace crimson
 // In-process self-play laboratory: two parameter sets of the same engine play paired games on every core, with no UCI
 // overhead. `duel` measures a difference; `spsa` (below) follows it.
 
-pub fn apply_params(mut prm: [i32; 132], spec: str) {
+pub fn apply_params(mut prm: [i32; 133], spec: str) {
     // "name=value,name=value"
     if spec.is_empty() || spec == "-" { return }
     let parts = spec.split(",")
@@ -48,7 +48,7 @@ fn parse_budget(s: str, soft: bool) -> Budget {
     }
 }
 
-fn move_limits(bud: Budget, prm: [i32; 132], left: u64) -> SearchLimits {
+fn move_limits(bud: Budget, prm: [i32; 133], left: u64) -> SearchLimits {
     if bud.bank == 0u64 { return bud.fixed }
     if bud.real {
         let ms = allot(prm, left / 1000u64, bud.inc / 1000u64, 0u64)
@@ -72,7 +72,7 @@ pub fn play_game(
     net_w: CrimsonNet,
     net_b: CrimsonNet,
     stop_flag: std.sync.Atomic<bool>,
-) -> u8 needs { std.sys.Stdio } {
+) -> u8 needs { std.sys.Stdio, Tables } {
     let b = start.clone()
     let ml = MoveList.new()
     tt_w.clear()
@@ -139,7 +139,7 @@ pub fn run_duel(
     net_b_path: str,
     att: AttackTables,
     z: Zobrist,
-) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
+) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, Tables } {
     let book = read_book(book_path)
     let net_a = CrimsonNet.load(net_a_path)
     let net_b = CrimsonNet.load(net_b_path)
@@ -236,7 +236,7 @@ pub fn run_screen(
     ideas: str,
     att: AttackTables,
     z: Zobrist,
-) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
+) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, Tables } {
     let book = read_book(book_path)
     let net = CrimsonNet.load(net_path)
     let nb = book.len()
@@ -251,7 +251,7 @@ pub fn run_screen(
         for tid in 0..threads {
             let t = fork {
                 let list = ideas.split(",")
-                let base: [i32; 132] = PARAM_DEF
+                let base: [i32; 133] = PARAM_DEF
                 apply_params(mut base, base_spec)
                 let wa = SearchWorker.new(0u64, InsightFlags.all_on())
                 let wb = SearchWorker.new(0u64, InsightFlags.all_on())
@@ -335,7 +335,7 @@ fn mine_game(
     net: CrimsonNet,
     stop_flag: std.sync.Atomic<bool>,
     mut pending: Vec<PendingSample>,
-) -> u8 needs { std.sys.Stdio } {
+) -> u8 needs { std.sys.Stdio, Tables } {
     pending.clear()
     let b = start.clone()
     let ml = MoveList.new()
@@ -383,7 +383,7 @@ fn mine_game(
 
 // A fresh opening for every pair: a few random legal moves, rejected if one side is already lost.
 @overflow(wrap)
-fn random_opening(mut w: SearchWorker, tt: TranspositionTable, mut rng: u64, att: AttackTables, z: Zobrist, net: CrimsonNet, stop_flag: std.sync.Atomic<bool>, mut out_ply: u64) -> Board needs { std.sys.Stdio } {
+fn random_opening(mut w: SearchWorker, tt: TranspositionTable, mut rng: u64, att: AttackTables, z: Zobrist, net: CrimsonNet, stop_flag: std.sync.Atomic<bool>, mut out_ply: u64) -> Board needs { std.sys.Stdio, Tables } {
     let ml = MoveList.new()
     while true {
         let b = Board.from_fen(STARTPOS_FEN, z)
@@ -422,9 +422,9 @@ pub fn run_mine(
     fact_share: u64,
     att: AttackTables,
     z: Zobrist,
-) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
+) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, Tables } {
     let net = CrimsonNet.load(net_path)
-    let start_prm: [i32; 132] = PARAM_DEF
+    let start_prm: [i32; 133] = PARAM_DEF
     apply_params(mut start_prm, spec)
     let theta = Vec.filled<f64>(NP, 0.0f64)
     for i in 0..NP { theta[i] = start_prm[i].to_f64() }
@@ -465,7 +465,7 @@ pub fn run_mine(
                 let buf = std.bytes.Bytes.with_capacity(262144u64)
                 let pend = Vec.with_capacity<PendingSample>(360u64)
                 let base = Vec.filled<f64>(NP, 0.0f64)
-                let flips: [i32; 132] = [0i32; 132]
+                let flips: [i32; 133] = [0i32; 133]
                 let n: u64 = 0u64
                 while true {
                     let k = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
@@ -614,7 +614,7 @@ fn unpack_board(rec: [u8], z: Zobrist) -> Board {
 }
 
 // crimson label <in> <out> <nodes> <threads> <net> [max_records] [spec]
-pub fn run_label(in_path: str, out_path: str, nodes: u64, threads: u64, net_path: str, limit: u64, spec: str, att: AttackTables, z: Zobrist) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
+pub fn run_label(in_path: str, out_path: str, nodes: u64, threads: u64, net_path: str, limit: u64, spec: str, att: AttackTables, z: Zobrist) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, Tables } {
     let data = std.sys.Fs.read(in_path) catch { _ => Vec.new<u8>() }
     let total = std.num.min<u64>(data.len() / 52u64, limit)
     let net = CrimsonNet.load(net_path)
@@ -696,7 +696,7 @@ fn write_file(path: str, data: std.bytes.Bytes) needs { std.sys.Fs } fails { std
 // crimson evals <records> <out.i16> <net> <count> [tempo]: the engine's static evaluation of each record (or what the
 // right to move is worth in it), to compare with the trainer.
 @overflow(wrap)
-pub fn run_evals(in_path: str, out_path: str, net_path: str, count: u64, tempo: bool, att: AttackTables, z: Zobrist) needs { std.sys.Stdio, std.sys.Fs } {
+pub fn run_evals(in_path: str, out_path: str, net_path: str, count: u64, tempo: bool, att: AttackTables, z: Zobrist) needs { std.sys.Stdio, std.sys.Fs, Tables } {
     let data = std.sys.Fs.read(in_path) catch { _ => Vec.new<u8>() }
     let all: [u8] = data.view_of()
     let net = CrimsonNet.load(net_path)

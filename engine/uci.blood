@@ -14,7 +14,7 @@ fn parse_uci_move(b: Board, s: str, att: AttackTables) -> u32 {
     MOVE_NONE
 }
 
-fn write_line(s: str) needs { std.sys.Stdio } {
+fn write_line(s: str) needs { std.sys.Stdio, Tables } {
     let out = std.bytes.Bytes.with_capacity(s.len() + 1u64)
     out.push_str(s)
     out.push_byte(10u8)
@@ -28,7 +28,7 @@ struct Heard {
 
 // Runs beside the search and keeps listening, so that `stop`, `isready` and `quit` work while the engine is thinking.
 // Anything else ends the listening and is handed back to the main loop.
-fn listen(carry: str, stop_flag: std.sync.Atomic<bool>, endless: bool) -> Heard needs { std.sys.Stdio } {
+fn listen(carry: str, stop_flag: std.sync.Atomic<bool>, endless: bool) -> Heard needs { std.sys.Stdio, Tables } {
     let buf = std.bytes.Bytes.with_capacity(4096u64)
     let chunk = std.bytes.Bytes.with_capacity(4096u64)
     buf.push_str(carry)
@@ -80,7 +80,7 @@ const BENCH_FENS: [str; 12] = [
     "3r2k1/pp3ppp/2n1b3/2bp4/8/2P2NP1/PP2PPBP/R2Q1RK1 w - - 0 14",
 ]
 
-pub fn run_bench(depth: i32, net_path: str, spec: str, att: AttackTables, z: Zobrist) needs { std.sys.Stdio, std.sys.Fs } {
+pub fn run_bench(depth: i32, net_path: str, spec: str, att: AttackTables, z: Zobrist) needs { std.sys.Stdio, std.sys.Fs, Tables } {
     let net = if !net_path.is_empty() { CrimsonNet.load(net_path) } else { CrimsonNet.empty() }
     let tt = TranspositionTable.new(16u64)
     let worker = SearchWorker.new(0u64, InsightFlags.all_on())
@@ -113,7 +113,7 @@ pub fn run_bench(depth: i32, net_path: str, spec: str, att: AttackTables, z: Zob
     write_line("$total_nodes nodes $nps nps (${ms}ms, nnue=${net.loaded})")
 }
 
-pub fn run_uci(default_net_path: str, att: AttackTables, z: Zobrist) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
+pub fn run_uci(default_net_path: str, att: AttackTables, z: Zobrist) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, Tables } {
     let hash_mb: u64 = 64u64
     let threads: u64 = 1u64
     let tt = TranspositionTable.new(hash_mb)
@@ -164,6 +164,7 @@ pub fn run_uci(default_net_path: str, att: AttackTables, z: Zobrist) needs { std
             write_line("option name Hash type spin default 64 min 1 max 4096")
             write_line("option name Threads type spin default 1 min 1 max 64")
             write_line("option name EvalFile type string default ")
+            write_line("option name SyzygyPath type string default <empty>")
             write_line("option name UseTension type check default true")
             write_line("option name UseVolatility type check default true")
             write_line("option name UseOnlineAdapt type check default true")
@@ -208,6 +209,10 @@ pub fn run_uci(default_net_path: str, att: AttackTables, z: Zobrist) needs { std
                     net = CrimsonNet.load(val)
                 }
                 worker.acc.clear_finny()
+            } else if name == "SyzygyPath" {
+                let most = if val.is_empty() || val == "<empty>" { 0u64 } else { open_tables(val, z) }
+                worker.prm[P_X_TB] = most.to_i32()
+                write_line("info string endgame tables for up to $most pieces")
             } else if name == "UseTension" {
                 flags.use_tension = val == "true"
                 worker.flags = flags
@@ -309,6 +314,7 @@ pub fn run_uci(default_net_path: str, att: AttackTables, z: Zobrist) needs { std
             let carry = inbuf.to_str_range(0u64, inbuf.len()) ?? ""
             inbuf.clear()
             let eof = false
+            let prm = worker.prm
             let helper_lim = SearchLimits { max_depth, max_nodes: 0u64, soft_nodes: 0u64, soft_ms: 0u64, hard_ms, infinite: true, silent: true, clocked: false }
             scope {
                 let listener = fork { listen(carry, stop_flag, infinite) }
@@ -323,6 +329,7 @@ pub fn run_uci(default_net_path: str, att: AttackTables, z: Zobrist) needs { std
                         let h = fork {
                             let b_copy = board.clone()
                             let hw = SearchWorker.new(tid, flags)
+                            hw.prm = prm
                             let hr = search_position(mut hw, mut b_copy, helper_lim, att, z, tt, net, stop_flag)
                             hr.best_move
                         }
@@ -364,5 +371,30 @@ pub fn run_uci(default_net_path: str, att: AttackTables, z: Zobrist) needs { std
         } else if cmd == "quit" {
             break
         }
+    }
+}
+
+// Reads positions from standard input and prints what the endgame tables say: the result for the mover, and the move.
+fn run_tables(att: AttackTables, z: Zobrist) needs { std.sys.Stdio, Tables } {
+    let inbuf = std.bytes.Bytes.with_capacity(65536u64)
+    let chunk = std.bytes.Bytes.with_capacity(65536u64)
+    while true {
+        chunk.clear()
+        let n = std.sys.Stdio.read_in(mut chunk) catch { _ => 0u64 }
+        if n == 0u64 { break }
+        inbuf.push_bytes(chunk.view_of())
+    }
+    let text = inbuf.to_str() ?? ""
+    let lines = text.split("\n")
+    for i in 0..lines.len() {
+        let l = lines[i].trim()
+        if l.is_empty() { continue }
+        let b = Board.from_fen(l, z)
+        let ml = MoveList.new()
+        gen_legal_moves(b, att, false, mut ml)
+        let m = if ml.len > 0u64 { table_move(b, ml) } else { (MOVE_NONE, TB_NONE) }
+        let r = table_result(b)
+        let mv = if m.0 == MOVE_NONE { "-" } else { move_to_uci(m.0) }
+        write_line("$r ${m.1} $mv")
     }
 }

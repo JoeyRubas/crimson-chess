@@ -71,15 +71,15 @@ fn tt_pack(best_move: u32, score: i32, static_eval: i32, depth: i32, bound: u8, 
 
 @inline(always)
 pub fn score_to_tt(score: i32, ply: i32) -> i32 {
-    if score >= SCORE_MATE_IN_MAX { score + ply }
-    else if score <= -SCORE_MATE_IN_MAX { score - ply }
+    if score >= SCORE_TB_IN_MAX { score + ply }
+    else if score <= -SCORE_TB_IN_MAX { score - ply }
     else { score }
 }
 
 @inline(always)
 pub fn score_from_tt(score: i32, ply: i32) -> i32 {
-    if score >= SCORE_MATE_IN_MAX { score - ply }
-    else if score <= -SCORE_MATE_IN_MAX { score + ply }
+    if score >= SCORE_TB_IN_MAX { score - ply }
+    else if score <= -SCORE_TB_IN_MAX { score + ply }
     else { score }
 }
 

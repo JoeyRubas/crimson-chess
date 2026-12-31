@@ -59,6 +59,8 @@ pub const SCORE_INF: i32 = 32000i32
 pub const SCORE_MATE: i32 = 31000i32
 pub const SCORE_MATE_IN_MAX: i32 = 30000i32
 pub const SCORE_NONE: i32 = 32002i32
+pub const SCORE_TB_WIN: i32 = 29950i32       // won by the endgame tables, minus the plies it takes to get there
+pub const SCORE_TB_IN_MAX: i32 = 29700i32
 pub const MAX_PLY: u64 = 128u64
 
 @inline(always)

@@ -49,7 +49,7 @@ pub fn SearchLimits.nodes(n: u64) -> SearchLimits {
 // How much of the clock one move may use: (aim, ceiling). Units are whatever the clock counts: milliseconds in a real
 // game, nodes in the laboratory, where games under a clock stay repeatable and do not care how busy the machine is.
 @overflow(wrap)
-pub fn allot(prm: [i32; 132], avail: u64, inc: u64, movestogo: u64) -> (u64, u64) {
+pub fn allot(prm: [i32; 133], avail: u64, inc: u64, movestogo: u64) -> (u64, u64) {
     let base = (if movestogo > 0u64 { avail / (movestogo + 1u64) } else { (avail * 10u64) / prm[P_TM_DIV].to_u64() }) + (inc * prm[P_TM_INC].to_u64()) / 100u64
     let soft = std.num.min<u64>(base, avail / 3u64 + 1u64)
     let hard = std.num.min<u64>((base * prm[P_TM_HARD].to_u64()) / 100u64, (avail * 4u64) / 5u64 + 1u64)
@@ -85,7 +85,8 @@ pub struct SearchWorker {
     pub limits: SearchLimits,
     pub flags: InsightFlags,
     pub thread_id: u64,
-    pub prm: [i32; 132],
+    pub tb_hits: u64,                   // answers taken from the endgame tables in this search
+    pub prm: [i32; 133],
 
     pub acc: AccStack,
     pub tiny: Vec<i16>,                 // the tiny network's accumulators, both sides, every ply
@@ -170,6 +171,7 @@ pub fn SearchWorker.new(thread_id: u64, flags: InsightFlags) -> SearchWorker {
         limits: SearchLimits.depth(64i32),
         flags,
         thread_id,
+        tb_hits: 0u64,
         prm: PARAM_DEF,
         acc: AccStack.new(),
         tiny: Vec.filled<i16>((MAX_PLY + 2u64) * 2u64 * TN_W, 0i16),
@@ -1077,7 +1079,7 @@ fn alphabeta(
     tt: TranspositionTable,
     net: CrimsonNet,
     stop_flag: std.sync.Atomic<bool>,
-) -> i32 {
+) -> i32 needs { Tables } {
     if ply < MAX_PLY { w.pv_len[ply] = 0u64 }
     if depth_in <= 0i32 && !(in_chk && w.prm[P_X_CHKEXT] == 1i32 && depth_in == 0i32) {
         return qsearch(mut w, mut b, alpha_in, beta_in, ply, in_chk, att, z, tt, net, stop_flag)
@@ -1131,6 +1133,23 @@ fn alphabeta(
             }
         }
         return ttp.score
+    }
+
+    // ---- Endgame tables: with this few pieces the result is known ----
+    let tb_floor: i32 = -SCORE_INF
+    let tb_ceil: i32 = SCORE_INF
+    if w.prm[P_X_TB] > 0i32 && !is_root && !has_excl && b.halfmove == 0u8 && b.castling == 0u8 && b.occ[2].popcount() <= w.prm[P_X_TB].to_u64() {
+        let r = table_result(b)
+        if r != TB_NONE {
+            w.tb_hits += 1u64
+            let s = if r == 2i32 { SCORE_TB_WIN - ply.to_i32() } else if r == -2i32 { ply.to_i32() - SCORE_TB_WIN } else { r }
+            if (r < 2i32 && r > -2i32) || (r == 2i32 && s >= beta) || (r == -2i32 && s <= alpha) {
+                tt.store(b.hash, MOVE_NONE, s, SCORE_NONE, std.num.min<i32>(depth + 6i32, 100i32), if r == 2i32 { TT_LOWER } else if r == -2i32 { TT_UPPER } else { TT_EXACT }, tt_pv, ply.to_i32())
+                return s
+            }
+            // On the principal variation keep searching for the shortest way, but never report less than the truth.
+            if r == 2i32 { tb_floor = s; alpha = std.num.max<i32>(alpha, s) } else { tb_ceil = s }
+        }
     }
 
     // ---- Static evaluation ----
@@ -1339,7 +1358,7 @@ fn alphabeta(
     let tgt = Targets { chk: [0u64; 6], hit: [0u64; 6] }
     let pk = Picker { stage: ST_TT, tt_move, i: 0u64, n: 0u64, bad: 0u64, bi: 0u64, skip_quiets: false }
 
-    let best_score: i32 = -SCORE_INF
+    let best_score: i32 = tb_floor
     let best_move: u32 = MOVE_NONE
     let moves_played: i32 = 0i32
     let late: i32 = 0i32
@@ -1664,6 +1683,7 @@ fn alphabeta(
     if moves_played == 0i32 {
         return if has_excl { alpha } else if in_chk { -SCORE_MATE + ply.to_i32() } else { 0i32 }
     }
+    if best_score > tb_ceil { best_score = tb_ceil }
 
     if w.prm[P_X_FHB] == 1i32 && best_score >= beta && best_score < SCORE_MATE_IN_MAX && beta > -SCORE_MATE_IN_MAX {
         best_score = (best_score * depth + beta) / (depth + 1i32)
@@ -1739,8 +1759,9 @@ pub fn search_position(
     tt: TranspositionTable,
     net: CrimsonNet,
     stop_flag: std.sync.Atomic<bool>,
-) -> SearchResult needs { std.sys.Stdio } {
+) -> SearchResult needs { std.sys.Stdio, Tables } {
     w.nodes = 0u64
+    w.tb_hits = 0u64
     if w.leaf_gap > 0u64 { w.leaf_next = 1u64 + splitmix64(mut w.leaf_rng) % (w.leaf_gap * 2u64) }
     w.seldepth = 0i32
     w.stopped = false
@@ -1780,6 +1801,20 @@ pub fn search_position(
             nodes: 0u64,
             static_eval: root_ev.score,
             volatility: root_ev.volatility,
+        }
+    }
+    // Won or lost by the tables: play their move, which makes progress whatever the search would think of. A drawn position
+    // is still searched, because the opponent may go wrong.
+    if w.prm[P_X_TB] > 0i32 && w.thread_id == 0u64 && !limits.infinite && b.occ[2].popcount() <= w.prm[P_X_TB].to_u64() {
+        let known = table_move(b, root_ml)
+        if known.0 != MOVE_NONE && known.1 != 0i32 {
+            w.nodes = 1u64
+            w.tb_hits = 1u64
+            w.pv_table[0] = known.0
+            w.pv_len[0] = 1u64
+            let s = if known.1 == 2i32 { SCORE_TB_WIN } else if known.1 == -2i32 { -SCORE_TB_WIN } else { known.1 }
+            if !limits.silent { print_info(w, tt, 1i32, s) }
+            return SearchResult { best_move: known.0, score: s, depth: 1i32, nodes: 1u64, static_eval: root_ev.score, volatility: root_ev.volatility }
         }
     }
     let best_move: u32 = root_ml.moves[0]

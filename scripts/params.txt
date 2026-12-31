@@ -132,3 +132,4 @@ x_qtop               0     0  1000    0     # quiescence asks the full network: 
 tn_main              0     0  2000    0     # the tiny network settles a main-search node alone when it is this far outside the window (0 = off)
 tn_qs                0     0  2000    0     # ... a quiescence node
 x_mtop               0     0  2000    0     # the main search asks the attack layer only when the cheap score is this close to the window, plus 64 per ply of depth (0 = always)
+x_tb                 0     0     7    0     # ask the endgame tables when this many pieces or fewer are left (set by SyzygyPath; 0 = never)

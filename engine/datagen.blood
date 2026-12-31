@@ -131,7 +131,7 @@ fn play_selfplay_game(
     nodes_per_move: u64,
     mut rng: u64,
     mut buf: std.bytes.Bytes,
-) -> u64 needs { std.sys.Stdio } {
+) -> u64 needs { std.sys.Stdio, Tables } {
     tt.clear()
     worker.clear_heuristics()
     let b = Board.from_fen(STARTPOS_FEN, z)
@@ -241,7 +241,7 @@ pub fn run_datagen(
     net_path: str,
     att: AttackTables,
     z: Zobrist,
-) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
+) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, Tables } {
     let net = if !net_path.is_empty() { CrimsonNet.load(net_path) } else { CrimsonNet.empty() }
     let t0 = std.perf.now_ns()
     let threads = std.num.clamp<u64>(num_threads, 1u64, 16u64)

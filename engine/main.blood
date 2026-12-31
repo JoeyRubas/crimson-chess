@@ -1,10 +1,13 @@
 namespace crimson
 
 pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, Tables } {
         let z = Zobrist.init()
         let att = AttackTables.init()
         let args = std.os.args()
+        // Laboratory games: CRIMSON_TB opens the endgame tables, x_tb=5 lets a side use them.
+        let tb_dir = std.sys.Env.var("CRIMSON_TB") ?? ""
+        let _ = if tb_dir.is_empty() { 0u64 } else { open_tables(tb_dir, z) }
         if args.len() > 0u64 && args[0] == "bench" {
             let d = if args.len() > 1u64 { (std.num.parse_u64(args[1]) ?? 10u64).to_i32() } else { 10i32 }
             let net_p = if args.len() > 2u64 { args[2] } else { "" }
@@ -64,6 +67,11 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
             let seed = if args.len() > 5u64 { std.num.parse_u64(args[5]) ?? 12345u64 } else { 12345u64 }
             let net_p = if args.len() > 6u64 { args[6] } else { "" }
             run_datagen(out_path, num_games, nodes_pm, n_threads, seed, net_p, att, z)
+            return
+        }
+        if args.len() > 0u64 && args[0] == "tables" {
+            // crimson tables: what the endgame tables say about positions given on standard input, one per line
+            run_tables(att, z)
             return
         }
         // Optional default EvalFile via CLI arg `--net <path>` or env `CRIMSON_NET`

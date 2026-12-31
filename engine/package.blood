@@ -2,4 +2,13 @@ Package {
     name: "crimson"
     version: "0.1.0"
     entry: "crimson.main"
+    // Fathom, the reader for Syzygy endgame tables (MIT licence).
+    ffi: Ffi {
+        symbols: ["tb_init", "tb_probe_wdl_impl", "tb_probe_root_impl"]
+        common: Link {
+            c_sources: ["vendor/fathom/tbprobe.c"]
+            include_dirs: ["vendor/fathom"]
+            c_flags: ["-O3", "-std=c11", "-DTB_NO_HELPER_API"]
+        }
+    }
 }
