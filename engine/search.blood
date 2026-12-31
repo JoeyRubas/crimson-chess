@@ -1282,8 +1282,9 @@ fn alphabeta(
         let bet_gap: i32 = 0i32
         let bet_d: i32 = 0i32
         let look = w.prm[P_X_AUDIT] > 0i32 && audit_now(mut w)
-        let trial = w.prm[P_X_TRIAL] > 0i32 && !is_root && moves_played >= 2i32 && best_score > -SCORE_MATE_IN_MAX
-            && alpha > -SCORE_MATE_IN_MAX && alpha < SCORE_MATE_IN_MAX && splitmix64(mut w.leaf_rng) % w.prm[P_X_TRIAL].to_u64() == 0u64
+        let trial = w.prm[P_X_TRIAL] > 0i32 && !is_root && depth >= 2i32 && moves_played >= 2i32 && best_score > -SCORE_MATE_IN_MAX
+            && alpha > -SCORE_MATE_IN_MAX && alpha < SCORE_MATE_IN_MAX
+            && splitmix64(mut w.leaf_rng) % w.prm[P_X_TRIAL].to_u64() < std.num.clamp<i32>(depth / 2i32, 1i32, 4i32).to_u64()      // deep moves are rare: try more of them
         if quiets_off && is_quiet && !trial {
             moves_played -= 1i32
             continue
@@ -1378,12 +1379,33 @@ fn alphabeta(
 
         // ---- Late move reductions ----
         if trial {
-            let n0 = w.nodes
-            let cc = w.cut_cnt[sp + 1u64]       // the search below changes this: note it first, or the answer leaks into the question
+            // A randomised trial. At a random depth D up to the full one: would one more ply (D - 1 -> D) have revealed that
+            // this move matters, and what did that ply cost? D = 1 stands for searching the move at all.
+            let cc = w.cut_cnt[sp + 1u64]       // the searches below change this: note it first, or the answer leaks into the question
             let rr = reduction(w, r, sp, is_pv, tt_pv, cutnode, improving, gives_chk, tt_noisy, is_quiet, in_chk, hist, corr, heat, alpha - ev)
             let jb = judge_node(w, sp, ply, new_depth, alpha, ev, heat + w.prm[P_HEAT_MID], corr, ttp, pieces, node_flags, tt_noisy, in_chk, is_pv, tt_move != MOVE_NONE)
             let vd = judge_move(w, jb, seen, hist, alpha - best_score, cc, is_quiet, gives_chk, w.killers[ply * 2u64] == m || w.killers[ply * 2u64 + 1u64] == m, pk.stage == ST_LOSING, pc % 6u8 == 0u8)
-            score = -alphabeta(mut w, mut b, new_depth, -alpha - 1i32, -alpha, ply + 1u64, !cutnode, gives_chk, att, z, tt, net, stop_flag)
+            let dose = 1i32 + (splitmix64(mut w.leaf_rng) % std.num.clamp<i32>(new_depth, 1i32, 8i32).to_u64()).to_i32()
+            let lo: i32 = alpha - 32000i32
+            let mid: i32 = alpha - 32000i32
+            let n0 = w.nodes
+            if dose < new_depth {
+                w.ss_red[sp] = dose
+                lo = -alphabeta(mut w, mut b, new_depth - dose, -alpha - 1i32, -alpha, ply + 1u64, true, gives_chk, att, z, tt, net, stop_flag)
+            }
+            let n1 = w.nodes
+            if dose > 1i32 && !w.stopped {
+                w.ss_red[sp] = dose - 1i32
+                mid = -alphabeta(mut w, mut b, new_depth - dose + 1i32, -alpha - 1i32, -alpha, ply + 1u64, true, gives_chk, att, z, tt, net, stop_flag)
+            }
+            w.ss_red[sp] = 0i32
+            let n2 = w.nodes
+            if !w.stopped { score = -alphabeta(mut w, mut b, new_depth, -alpha - 1i32, -alpha, ply + 1u64, !cutnode, gives_chk, att, z, tt, net, stop_flag) }
+            let c_mid = n2 - n1
+            if dose == 1i32 {
+                mid = score
+                c_mid = w.nodes - n2
+            }
             if !w.stopped {
                 let k1 = w.killers[ply * 2u64] == m || w.killers[ply * 2u64 + 1u64] == m
                 let pm = w.ss_move[sp - 1u64]
@@ -1411,9 +1433,16 @@ fn alphabeta(
                 w.audit_buf.push_byte((if ttp.hit { ttp.depth } else { 0i32 }).to_u8())
                 w.audit_buf.push_byte(ttp.bound | (std.num.min<i32>(cc, 15i32).to_u8() << 4u8))
                 w.audit_buf.push_u16_le(ply.to_u16())
-                w.audit_buf.push_u32_le(std.num.min<u64>(w.nodes - n0, 4000000000u64).to_u32())
+                w.audit_buf.push_u32_le(std.num.min<u64>(w.nodes - n2, 4000000000u64).to_u32())
                 w.audit_buf.push_u16_le((pcto * 64u64 + move_from(m)).to_u16())
                 w.audit_buf.push_u16_le(c16(vd))
+                w.audit_buf.push_byte(dose.to_u8())
+                w.audit_buf.push_byte(std.num.clamp<i32>(depth / 2i32, 1i32, 4i32).to_u8())
+                w.audit_buf.push_u16_le(c16(lo - alpha))
+                w.audit_buf.push_u16_le(c16(mid - alpha))
+                w.audit_buf.push_u16_le(0u16)
+                w.audit_buf.push_u32_le(std.num.min<u64>(n1 - n0, 4000000000u64).to_u32())
+                w.audit_buf.push_u32_le(std.num.min<u64>(c_mid, 4000000000u64).to_u32())
             }
         } else if depth >= 2i32 && moves_played > (if is_root { 2i32 } else { 1i32 }) && (is_quiet || pk.stage == ST_LOSING || (!tt_pv && w.prm[P_X_CAPLMR] == 1i32)) {
             if judging && w.prm[P_JUDGE_GAIN] > 0i32 && moves_played >= 2i32 && best_score > -SCORE_MATE_IN_MAX {
