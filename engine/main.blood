@@ -41,7 +41,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
             return
         }
         if args.len() > 4u64 && args[0] == "evals" {
-            run_evals(args[1], args[2], args[3], std.num.parse_u64(args[4]) ?? 1000u64, att, z)
+            run_evals(args[1], args[2], args[3], std.num.parse_u64(args[4]) ?? 1000u64, args.len() > 5u64 && args[5] == "tempo", att, z)
             return
         }
         if args.len() > 0u64 && args[0] == "perft" {

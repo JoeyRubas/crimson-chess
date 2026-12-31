@@ -73,6 +73,14 @@ se_min              7     4    10    0     # depth from which the hash move is t
 rfp_dep             9     6    16    0
 fut_dep             8     6    16    0
 qs_evas             1     1     4    0     # quiet check evasions tried in quiescence before giving up
+heat_mid           120    20   300    0     # temperature (cp the right to move is worth) that leaves every margin as it is
+heat_rfp             0   -32    96    6     # reverse futility: margins grow with temperature
+heat_fut             0   -32    96    6     # the same for futility pruning of quiet moves
+heat_raz             0   -32    96    6     # ... razoring
+heat_lmp             0   -32    96    6     # ... late-move count
+heat_lmr             0   -64   160   10     # reduce less in hot positions, more in cold ones
+heat_nmp          2000  -200  2000    0     # skip the null move when passing is expected to end this far below beta
+heat_hind            0     0   600    0     # give a reduced move a ply back when the position it reaches is this hot
 tm_div             220   120   420   14     # clock: tenths of a move the remaining time is split over
 tm_inc              75    40   100    4     # clock: percent of the increment spent every move
 tm_hard            350   180   800   25     # clock: ceiling for one move, percent of its share

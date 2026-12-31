@@ -8,6 +8,7 @@ namespace crimson
 pub struct EvalOutput {
     pub score: i32,         // side-to-move centipawns
     pub volatility: i32,    // predicted evaluation uncertainty / sharpness (0..300 cp)
+    pub tempo: i32,         // what the right to move is worth here (0 when it was not asked for)
 }
 
 // First-principles MG/EG piece values
@@ -220,5 +221,5 @@ pub fn evaluate_bootstrap(b: Board, att: AttackTables) -> EvalOutput {
     // Rough heuristic volatility estimate for bootstrap mode (replaced by Neural Volatility Head in NNUE!)
     let vol = std.num.clamp<i32>(20i32 + tension_count * 10i32 + clamped_phase * 2i32, 15i32, 220i32)
 
-    EvalOutput { score: stm_score, volatility: vol }
+    EvalOutput { score: stm_score, volatility: vol, tempo: 0i32 }
 }

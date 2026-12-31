@@ -49,7 +49,7 @@ pub fn SearchLimits.nodes(n: u64) -> SearchLimits {
 // How much of the clock one move may use: (aim, ceiling). Units are whatever the clock counts: milliseconds in a real
 // game, nodes in the laboratory, where games under a clock stay repeatable and do not care how busy the machine is.
 @overflow(wrap)
-pub fn allot(prm: [i32; 101], avail: u64, inc: u64, movestogo: u64) -> (u64, u64) {
+pub fn allot(prm: [i32; 109], avail: u64, inc: u64, movestogo: u64) -> (u64, u64) {
     let base = (if movestogo > 0u64 { avail / (movestogo + 1u64) } else { (avail * 10u64) / prm[P_TM_DIV].to_u64() }) + (inc * prm[P_TM_INC].to_u64()) / 100u64
     let soft = std.num.min<u64>(base, avail / 3u64 + 1u64)
     let hard = std.num.min<u64>((base * prm[P_TM_HARD].to_u64()) / 100u64, (avail * 4u64) / 5u64 + 1u64)
@@ -85,7 +85,7 @@ pub struct SearchWorker {
     pub limits: SearchLimits,
     pub flags: InsightFlags,
     pub thread_id: u64,
-    pub prm: [i32; 101],
+    pub prm: [i32; 109],
 
     pub acc: AccStack,
 
@@ -101,6 +101,8 @@ pub struct SearchWorker {
     pub ss_hidx: [u64; 144],            // butterfly index of the quiet move made at this ply
     pub excluded: [u32; 130],
     pub ss_red: [i32; 144],             // plies taken off the move made at this ply
+    pub ss_heat: [i32; 144],            // temperature of the position at this ply, relative to lukewarm
+    pub hot: bool,                      // some margin listens to the temperature
     pub cut_cnt: [i32; 144],            // how many nodes at this ply have failed high under the current grandparent
     pub low_hist: Vec<i16>,             // first four plies * from * to, forgotten after every search
 
@@ -172,6 +174,8 @@ pub fn SearchWorker.new(thread_id: u64, flags: InsightFlags) -> SearchWorker {
         ss_hidx: [NO_HIDX; 144],
         excluded: [MOVE_NONE; 130],
         ss_red: [0i32; 144],
+        ss_heat: [0i32; 144],
+        hot: false,
         cut_cnt: [0i32; 144],
         low_hist: Vec.filled<i16>(16384u64, 0i16),
         killers: [MOVE_NONE; 264],
@@ -245,6 +249,27 @@ pub fn eval_pos(mut w: SearchWorker, b: Board, ply: u64, att: AttackTables, net:
     } else {
         evaluate_bootstrap(b, att)
     }
+}
+
+// Temperature, after the theory of combinatorial games: how much the right to move is worth in this position, relative
+// to a lukewarm one. In a cold position nothing much can happen, and the static evaluation holds; in a hot one the next
+// move decides everything, and it does not. Every pruning margin is a bet on the static evaluation, so it should know.
+@inline(always)
+@overflow(wrap)
+fn heat_at(mut w: SearchWorker, b: Board, ply: u64, att: AttackTables, net: CrimsonNet) -> i32 {
+    if !net.loaded { return 0i32 }
+    acc_ensure(mut w.acc, net, b, ply)
+    let a = ply * NN_MAX_FT_OUT
+    let t = nnue_tempo(net, w.acc.white.view_of()[a..(a + net.ft_out)], w.acc.black.view_of()[a..(a + net.ft_out)], b, att)
+    std.num.clamp<i32>(t, 0i32, 400i32) - w.prm[P_HEAT_MID]
+}
+
+// A margin that is right for a lukewarm position, stretched for hot ones and shrunk for cold ones.
+@inline(always)
+@overflow(wrap)
+fn by_heat(margin: i32, heat: i32, k: i32) -> i32 {
+    if k == 0i32 { return margin }
+    (margin * std.num.max<i32>(128i32 + (heat * k) / 64i32, 16i32)) / 128i32
 }
 
 @inline(never)
@@ -889,11 +914,13 @@ fn alphabeta(
     let ev: i32 = SCORE_NONE         // corrected static evaluation
     let est: i32 = SCORE_NONE        // the same, sharpened by whatever the hash table already proved
     let corr: i32 = 0i32
+    let heat: i32 = 0i32
     if in_chk {
         w.ss_eval[sp] = SCORE_NONE
     } else if has_excl {
         ev = w.ss_eval[sp]
         est = ev
+        heat = w.ss_heat[sp]
     } else {
         raw_eval = if ttp.hit && ttp.static_eval != SCORE_NONE && w.prm[P_X_TTEV] == 1i32 { ttp.static_eval } else { eval_pos(mut w, b, ply, att, net, true).score }
         if w.nodes >= w.leaf_next && !ttp.hit { sample_leaf(mut w, b, att, raw_eval, ply) }
@@ -901,6 +928,10 @@ fn alphabeta(
         ev = adjust_eval(raw_eval, corr, b.halfmove)
         w.ss_eval[sp] = ev
         est = ev
+        if w.hot {
+            heat = heat_at(mut w, b, ply, att, net)
+            w.ss_heat[sp] = heat
+        }
         if ttp.hit {
             if (ttp.bound & (if ttp.score > ev { TT_LOWER } else { TT_UPPER })) != 0u8 { est = ttp.score }
         } else {
@@ -928,6 +959,7 @@ fn alphabeta(
     // The parent guessed how much this move deserved before anyone had evaluated the position. Now we know better.
     if w.prm[P_X_HIND] == 1i32 && prior_red > 0i32 && !in_chk && !has_excl && w.ss_eval[sp - 1u64] != SCORE_NONE {
         if prior_red >= 3i32 && !opp_worse { depth += 1i32 }
+        else if w.prm[P_HEAT_HIND] > 0i32 && heat + w.prm[P_HEAT_MID] >= w.prm[P_HEAT_HIND] { depth += 1i32 }
         else if depth >= 2i32 && ev + w.ss_eval[sp - 1u64] > 200i32 { depth -= 1i32 }
     }
 
@@ -938,12 +970,12 @@ fn alphabeta(
                 - (if improving { w.prm[P_RFP_IMP] } else { 0i32 })
                 - (if opp_worse { w.prm[P_RFP_WORSE] } else { 0i32 })
                 + (std.num.min<i32>(if corr < 0i32 { -corr } else { corr }, 100i32) * w.prm[P_RFP_CORR]) / 32i32
-            if est - margin >= beta {
+            if est - by_heat(margin, heat, w.prm[P_HEAT_RFP]) >= beta {
                 return beta + ((est - beta) * w.prm[P_RFP_BLEND]) / 1024i32
             }
         }
 
-        if depth <= 4i32 && est + w.prm[P_RAZ_BASE] + w.prm[P_RAZ_MUL] * depth * depth <= alpha {
+        if depth <= 4i32 && est + by_heat(w.prm[P_RAZ_BASE] + w.prm[P_RAZ_MUL] * depth * depth, heat, w.prm[P_HEAT_RAZ]) <= alpha {
             let q = qsearch(mut w, mut b, alpha, alpha + 1i32, ply, false, att, z, tt, net, stop_flag)
             if w.stopped { return 0i32 }
             if q <= alpha { return q }
@@ -951,6 +983,7 @@ fn alphabeta(
 
         if depth >= 2i32 && est >= beta && ev + w.prm[P_NMP_DM] * depth - w.prm[P_NMP_OFF] >= beta
             && (cutnode || w.prm[P_X_NMPCUT] == 0i32)
+            && ev - heat - w.prm[P_HEAT_MID] + w.prm[P_HEAT_NMP] >= beta
             && ply >= w.nmp_min_ply && w.ss_move[sp - 1u64] != MOVE_NONE && beta > -SCORE_MATE_IN_MAX
             && b.has_non_pawn_material(b.side) {
             let r = (w.prm[P_NMP_BASE] + w.prm[P_NMP_DEP] * depth) / 1024i32
@@ -1066,12 +1099,12 @@ fn alphabeta(
         if !is_root && has_pieces && best_score > -SCORE_MATE_IN_MAX && (!is_pv || w.prm[P_X_PVPRUNE] == 1i32) {
             let lmr_d = std.num.max<i32>(depth - 1i32 - (r - (hist * w.prm[P_LMR_HIST]) / 8192i32) / 1024i32, 0i32)
             if is_quiet {
-                let lim = w.prm[P_LMP_BASE] + w.prm[P_LMP_MUL] * depth * depth
+                let lim = by_heat(w.prm[P_LMP_BASE] + w.prm[P_LMP_MUL] * std.num.min<i32>(depth * depth, 1000i32), heat, w.prm[P_HEAT_LMP])
                 if moves_played * 1024i32 > (if improving { lim } else { (lim * w.prm[P_LMP_NIMP]) / 1024i32 }) {
                     if !in_chk || w.prm[P_X_EVLMP] == 1i32 { pk.skip_quiets = true }
                 }
                 if !in_chk && lmr_d <= w.prm[P_FUT_DEP] {
-                    let fut = ev + w.prm[P_FUT_BASE] + w.prm[P_FUT_MUL] * lmr_d + (hist * w.prm[P_FUT_HIST]) / 16384i32
+                    let fut = ev + by_heat(w.prm[P_FUT_BASE] + w.prm[P_FUT_MUL] * lmr_d, heat, w.prm[P_HEAT_FUT]) + (hist * w.prm[P_FUT_HIST]) / 16384i32
                     if fut <= alpha {
                         if fut > best_score && w.prm[P_X_FUTSOFT] == 1i32 { best_score = fut }
                         pk.skip_quiets = true
@@ -1141,6 +1174,7 @@ fn alphabeta(
                 if ((tgt.hit[pt] >> move_to(m)) & 1u64) != 0u64 || ((danger >> move_from(m)) & 1u64) != 0u64 { r -= w.prm[P_LMR_THR] }
             }
             r -= (hist * w.prm[P_LMR_HIST]) / 8192i32
+            r -= (heat * w.prm[P_HEAT_LMR]) / 16i32
             r -= (std.num.min<i32>(if corr < 0i32 { -corr } else { corr }, 100i32) * w.prm[P_LMR_CORR]) / 32i32
             let red_d = std.num.clamp<i32>(new_depth - r / 1024i32, 1i32, std.num.max<i32>(new_depth, 1i32))
             w.ss_red[sp] = new_depth - red_d
@@ -1337,6 +1371,8 @@ pub fn search_position(
         w.cut_cnt[i] = 0i32
     }
     for i in 0..16384u64 { w.low_hist[i] = 0i16 }
+    w.hot = w.prm[P_HEAT_RFP] != 0i32 || w.prm[P_HEAT_FUT] != 0i32 || w.prm[P_HEAT_RAZ] != 0i32 || w.prm[P_HEAT_LMP] != 0i32
+        || w.prm[P_HEAT_LMR] != 0i32 || w.prm[P_HEAT_NMP] < 2000i32 || w.prm[P_HEAT_HIND] != 0i32
 
     if net.loaded {
         acc_reset_root(mut w.acc, net, b)

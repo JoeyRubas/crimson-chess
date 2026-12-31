@@ -1413,6 +1413,7 @@ pub fn nnue_evaluate(
         return EvalOutput {
             score: std.num.clamp<i32>(deep_evaluate(net.deep, stm, ntm, out_bucket, tm.0, tm.1), -SCORE_MATE_IN_MAX + 200i32, SCORE_MATE_IN_MAX - 200i32),
             volatility: 60i32,
+            tempo: 0i32,
         }
     }
     let half = net.ft_out >> 1u64
@@ -1459,6 +1460,7 @@ pub fn nnue_evaluate(
         return EvalOutput {
             score: std.num.clamp<i32>(raw_cp, -SCORE_MATE_IN_MAX + 200i32, SCORE_MATE_IN_MAX - 200i32),
             volatility: 60i32,
+            tempo: 0i32,
         }
     }
 
@@ -1556,6 +1558,7 @@ pub fn nnue_evaluate(
         return EvalOutput {
             score: std.num.clamp<i32>(raw_cp + deep_cp + online_adj, -SCORE_MATE_IN_MAX + 200i32, SCORE_MATE_IN_MAX - 200i32),
             volatility: vol_cp,
+            tempo: 0i32,
         }
     }
 
@@ -1638,7 +1641,57 @@ pub fn nnue_evaluate(
     EvalOutput {
         score: std.num.clamp<i32>(raw_cp + deep_cp + online_adj, -SCORE_MATE_IN_MAX + 200i32, SCORE_MATE_IN_MAX - 200i32),
         volatility: vol_cp,
+        tempo: 0i32,
     }
+}
+
+// What is the right to move worth here? Ask the network about the same position with the other side to move and add the
+// two answers. Each is from its own mover's viewpoint, so everything cancels except the value of the tempo.
+// Both answers read the same accumulators, and (s*s + n*n) * (w0 + w1) + 2 * s*n * w2 gives their sum in one pass.
+@overflow(wrap)
+pub fn nnue_tempo(net: CrimsonNet, stm_in: [i16], ntm_in: [i16], b: Board, att: AttackTables) -> i32 {
+    if net.version != 8u32 || net.ft_out != 512u64 { return 0i32 }
+    let piece_cnt = b.occ[2].popcount()
+    let out_bucket = if piece_cnt <= 2u64 { 0u64 } else { std.num.min<u64>((piece_cnt - 2u64) / 4u64, 7u64) }
+    let base = out_bucket * 768u64
+    let stm = stm_in[0u64..512u64]
+    let ntm = ntm_in[0u64..512u64]
+    let w = net.out_w.view_of()[base..(base + 768u64)]
+    let lo = std.simd.i16x16.splat(0i16)
+    let hi = std.simd.i16x16.splat(255i16)
+    let acc0 = std.simd.i32x8.splat(0i32)
+    let acc1 = std.simd.i32x8.splat(0i32)
+    let acc2 = std.simd.i32x8.splat(0i32)
+    let i: u64 = 0u64
+    while i < 256u64 {
+        let s = std.simd.i16x16.min(std.simd.i16x16.max(ld(stm, i), lo), hi)
+        let n = std.simd.i16x16.min(std.simd.i16x16.max(ld(ntm, i), lo), hi)
+        let cs = std.simd.i16x16.min(std.simd.i16x16.max(ld(stm, 256u64 + i), lo), hi)
+        let cn = std.simd.i16x16.min(std.simd.i16x16.max(ld(ntm, 256u64 + i), lo), hi)
+        let w0 = ld(w, i)
+        let w1 = ld(w, 256u64 + i)
+        acc0 = std.simd.i32x8.wrapping_add(acc0, std.simd.i32x8.wrapping_add(std.simd.i16x16.madd(s * w0, s), std.simd.i16x16.madd(s * w1, s)))
+        acc1 = std.simd.i32x8.wrapping_add(acc1, std.simd.i32x8.wrapping_add(std.simd.i16x16.madd(n * w0, n), std.simd.i16x16.madd(n * w1, n)))
+        acc2 = std.simd.i32x8.wrapping_add(acc2, std.simd.i16x16.madd(cs * ld(w, 512u64 + i), cn))
+        i += 16u64
+    }
+    let cross = std.simd.i32x8.reduce_add(acc2)
+    let wide = std.simd.i32x8.reduce_add(std.simd.i32x8.wrapping_add(acc0, acc1)) + 2i32 * cross
+    let tm = extract_tension_masks(b, att)
+    let tvw = net.tension_val_w.view_of()
+    let tv = out_bucket * NN_TENSION_IN
+    let t_sum: i32 = 0i32
+    let m0 = tm.0
+    while m0 != 0u64 {
+        let k = tv + pop_lsb(mut m0)
+        t_sum += tvw[k].to_i32() + tvw[k + 48u64].to_i32()
+    }
+    let m1 = tm.1
+    while m1 != 0u64 {
+        let k = tv + pop_lsb(mut m1)
+        t_sum += tvw[k].to_i32() + tvw[k + 48u64].to_i32()
+    }
+    ((wide / 255i32 + 2i32 * net.out_b[out_bucket] + (t_sum << 6i32)) * 400i32) / 16320i32
 }
 
 @overflow(wrap)
