@@ -80,10 +80,11 @@ const BENCH_FENS: [str; 12] = [
     "3r2k1/pp3ppp/2n1b3/2bp4/8/2P2NP1/PP2PPBP/R2Q1RK1 w - - 0 14",
 ]
 
-pub fn run_bench(depth: i32, net_path: str, att: AttackTables, z: Zobrist) needs { std.sys.Stdio, std.sys.Fs } {
+pub fn run_bench(depth: i32, net_path: str, spec: str, att: AttackTables, z: Zobrist) needs { std.sys.Stdio, std.sys.Fs } {
     let net = if !net_path.is_empty() { CrimsonNet.load(net_path) } else { CrimsonNet.empty() }
     let tt = TranspositionTable.new(16u64)
     let worker = SearchWorker.new(0u64, InsightFlags.all_on())
+    apply_params(mut worker.prm, spec)
     let stop_flag = std.sync.Atomic.new<bool>(false)
     let t0 = std.perf.now_ns()
     let total_nodes: u64 = 0u64
@@ -344,7 +345,7 @@ pub fn run_uci(default_net_path: str, att: AttackTables, z: Zobrist) needs { std
             if eof && inbuf.is_empty() { break }
         } else if cmd == "bench" {
             let d = if tokens.len() >= 2u64 { (std.num.parse_u64(tokens[1]) ?? 10u64).to_i32() } else { 10i32 }
-            run_bench(d, default_net_path, att, z)
+            run_bench(d, default_net_path, "-", att, z)
         } else if cmd == "perft" {
             let d = if tokens.len() >= 2u64 { std.num.parse_u64(tokens[1]) ?? 5u64 } else { 5u64 }
             let t0 = std.perf.now_ns()

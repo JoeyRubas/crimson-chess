@@ -86,7 +86,10 @@ lmp_gap              32   -32    96    6     # late-move count shrinks as the ev
 nmp_pass             0     0  2000   60     # null move reduction by what passing is expected to be worth (1024ths per 100 cp)
 rfp_cap           2000   100  2000    0     # reverse futility: the margin stops growing with depth here
 rfp_ncut             0     0   500   16     # ... extra margin where no cutoff is expected
-judge_gain           0     0  1536   70     # reductions: 0 = the hand-made formula, 1024 = the judge, in between a blend
+jg_all               0     0  1536   70     # reductions at expected all-nodes: 0 = the hand-made formula, 1024 = the judge, in between a blend
+jg_cut               0     0  1536   70     # ... at expected cut nodes
+jg_was               0     0  1536   70     # ... at nodes that once were on the principal variation
+jg_pv                0     0  1536   70     # ... on it
 jo_all               0 -2500  2500  120     # the judge's reductions, moved by this much at expected all-nodes (1024ths of a ply)
 jo_cut               0 -2500  2500  120     # ... at expected cut nodes
 jo_was               0 -2500  2500  120     # ... at nodes that once were on the principal variation

@@ -49,7 +49,7 @@ pub fn SearchLimits.nodes(n: u64) -> SearchLimits {
 // How much of the clock one move may use: (aim, ceiling). Units are whatever the clock counts: milliseconds in a real
 // game, nodes in the laboratory, where games under a clock stay repeatable and do not care how busy the machine is.
 @overflow(wrap)
-pub fn allot(prm: [i32; 125], avail: u64, inc: u64, movestogo: u64) -> (u64, u64) {
+pub fn allot(prm: [i32; 128], avail: u64, inc: u64, movestogo: u64) -> (u64, u64) {
     let base = (if movestogo > 0u64 { avail / (movestogo + 1u64) } else { (avail * 10u64) / prm[P_TM_DIV].to_u64() }) + (inc * prm[P_TM_INC].to_u64()) / 100u64
     let soft = std.num.min<u64>(base, avail / 3u64 + 1u64)
     let hard = std.num.min<u64>((base * prm[P_TM_HARD].to_u64()) / 100u64, (avail * 4u64) / 5u64 + 1u64)
@@ -85,7 +85,7 @@ pub struct SearchWorker {
     pub limits: SearchLimits,
     pub flags: InsightFlags,
     pub thread_id: u64,
-    pub prm: [i32; 125],
+    pub prm: [i32; 128],
 
     pub acc: AccStack,
 
@@ -672,13 +672,13 @@ fn judge_move(w: SearchWorker, bn: Bench, nth: i32, hist: i32, short: i32, cuts:
 }
 
 // Search a late move to the depth where one more ply stops being worth its price. The verdict is the logarithm of that
-// worth (moves that matter found per node), so the answer is a straight line in it. judge_gain blends it with the formula.
+// worth (moves that matter found per node), so the answer is a straight line in it. jg_* blend it with the formula.
 @inline(always)
 @overflow(wrap)
 fn judged_reduction(w: SearchWorker, bn: Bench, new_depth: i32, verdict: i32, hand: i32) -> i32 {
     let k = bn.kind * 3u64
     let r = J_CLASS[k] + J_CLASS[k + 1u64] * new_depth - (J_CLASS[k + 2u64] * verdict) / 1024i32 + w.prm[P_JO_ALL + bn.kind]
-    hand + ((r - hand) * w.prm[P_JUDGE_GAIN]) / 1024i32
+    hand + ((r - hand) * w.prm[P_JG_ALL + bn.kind]) / 1024i32
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1264,7 +1264,7 @@ fn alphabeta(
     let late: i32 = 0i32
     let seen: i32 = 0i32           // moves offered so far, skipped ones included
     let bn = Bench { sum: std.simd.i32x8.splat(0i32), ready: false, alpha: 0i32, lnd: 0i32, kind: 0u64 }
-    let judging = !is_root && (w.prm[P_JUDGE_GAIN] > 0i32 || w.prm[P_JUDGE_SKIP] > 0i32)
+    let judging = !is_root && (w.prm[P_JG_ALL] + w.prm[P_JG_CUT] + w.prm[P_JG_WAS] + w.prm[P_JG_PV] > 0i32 || w.prm[P_JUDGE_SKIP] > 0i32)
     let quiets_off = false         // during trials the rules only mark the remaining quiet moves, so that some still get a turn
     let q_hidx: [u64; 48] = [0u64; 48]
     let q_pcto: [u64; 48] = [0u64; 48]
@@ -1462,7 +1462,7 @@ fn alphabeta(
             }
         } else if depth >= 2i32 && moves_played > (if is_root { 2i32 } else { 1i32 }) && (is_quiet || pk.stage == ST_LOSING || (!tt_pv && w.prm[P_X_CAPLMR] == 1i32)) {
             r = reduction(w, r, sp, is_pv, tt_pv, cutnode, improving, gives_chk, tt_noisy, is_quiet, in_chk, hist, corr, heat, alpha - ev)
-            if judging && w.prm[P_JUDGE_GAIN] > 0i32 && new_depth >= 2i32 && best_score > -SCORE_MATE_IN_MAX {
+            if judging && new_depth >= 2i32 && best_score > -SCORE_MATE_IN_MAX {
                 if !bn.ready || bn.alpha != alpha { bn = judge_node(w, sp, ply, new_depth, alpha, ev, heat + w.prm[P_HEAT_MID], corr, ttp, pieces, node_flags, tt_noisy, in_chk, is_pv, tt_move != MOVE_NONE) }
                 r = judged_reduction(w, bn, new_depth, judge_move(w, bn, seen, hist, alpha - best_score, w.cut_cnt[sp + 1u64], is_quiet, gives_chk, w.killers[ply * 2u64] == m || w.killers[ply * 2u64 + 1u64] == m, pk.stage == ST_LOSING, pc % 6u8 == 0u8), r)
             }
@@ -1679,7 +1679,7 @@ pub fn search_position(
     for i in 0..16384u64 { w.low_hist[i] = 0i16 }
     w.hot = w.prm[P_HEAT_RFP] != 0i32 || w.prm[P_HEAT_FUT] != 0i32 || w.prm[P_HEAT_RAZ] != 0i32 || w.prm[P_HEAT_LMP] != 0i32
         || w.prm[P_HEAT_LMR] != 0i32 || w.prm[P_HEAT_NMP] < 600i32 || w.prm[P_HEAT_HIND] != 0i32 || w.prm[P_X_AUDIT] != 0i32 || w.prm[P_X_TRIAL] != 0i32 || w.prm[P_NMP_PASS] != 0i32
-        || w.prm[P_JUDGE_GAIN] != 0i32 || w.prm[P_JUDGE_SKIP] != 0i32
+        || w.prm[P_JG_ALL] + w.prm[P_JG_CUT] + w.prm[P_JG_WAS] + w.prm[P_JG_PV] + w.prm[P_JUDGE_SKIP] != 0i32
     w.audit_ply = std.u64.MAX
 
     if net.loaded {

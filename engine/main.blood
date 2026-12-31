@@ -8,7 +8,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
         if args.len() > 0u64 && args[0] == "bench" {
             let d = if args.len() > 1u64 { (std.num.parse_u64(args[1]) ?? 10u64).to_i32() } else { 10i32 }
             let net_p = if args.len() > 2u64 { args[2] } else { "" }
-            run_bench(d, net_p, att, z)
+            run_bench(d, net_p, if args.len() > 3u64 { args[3] } else { "-" }, att, z)
             return
         }
         if args.len() > 8u64 && args[0] == "duel" {
