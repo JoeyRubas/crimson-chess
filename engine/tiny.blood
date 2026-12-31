@@ -1,0 +1,124 @@
+namespace crimson
+
+// The tiny network: 48 KB of weights, so it stays in the level-1 cache next to the search. It does not give a score.
+// Alpha-beta only asks whether a position is above or below a number, so it gives a floor and a ceiling for what the full
+// network would say, and the full network is asked only when the number lies between them.
+
+pub const TN_W: u64 = 64u64          // numbers per side
+
+pub struct TinyNet {
+    pub loaded: bool,
+    pub row: Vec<i8>,     // 768 (piece, square) * 64 (1.0 = 64)
+    pub b: Vec<i16>,      // 64
+    pub out: Vec<i16>,    // 8 piece-count buckets * (floor, middle, ceiling) * 128
+    pub ob: Vec<f32>,     // 8 * 3, centipawns
+    pub scale: f32,       // centipawns per unit of the integer sums
+}
+
+pub fn TinyNet.empty() -> TinyNet {
+    TinyNet { loaded: false, row: Vec.new<i8>(), b: Vec.new<i16>(), out: Vec.new<i16>(), ob: Vec.new<f32>(), scale: 0.0f32 }
+}
+
+// The block "CTNY", width, rows, bias, output weights in centipawns (f32), output bias.
+@overflow(wrap)
+pub fn TinyNet.read(d: [u8], start: u64) -> TinyNet {
+    let t = TinyNet.empty()
+    let need = start + 8u64 + 768u64 * TN_W + 2u64 * TN_W + 4u64 * (8u64 * 3u64 * 2u64 * TN_W + 24u64)
+    if d.len() < need || d[start] != 67u8 || d[start + 1u64] != 84u8 || d[start + 2u64] != 78u8 || d[start + 3u64] != 89u8 || read_i32_le(d, start + 4u64) != 64i32 { return t }
+    let pos = start + 8u64
+    t.row = read_bytes(d, mut pos, 768u64 * TN_W, 768u64 * TN_W)
+    for _ in 0..TN_W {
+        t.b.push(read_i16_le(d, pos))
+        pos += 2u64
+    }
+    let o = read_f32s(d, mut pos, 8u64 * 3u64 * 2u64 * TN_W)
+    t.ob = read_f32s(d, mut pos, 24u64)
+    // The largest weight becomes 8000, which keeps eight sums of products of 127 * 127 inside 32 bits.
+    let top: f32 = 0.000001f32
+    for i in 0..o.len() { top = std.f32.max(top, std.f32.abs(o[i])) }
+    t.scale = top / 8000.0f32
+    for i in 0..o.len() { t.out.push(std.f32.round(o[i] / t.scale).to_i32().to_i16()) }
+    t.loaded = true
+    t
+}
+
+@inline(always)
+@overflow(wrap)
+fn tiny_row(persp: u64, pc: u8, sq: u64) -> u64 {
+    let p = pc.to_u64()
+    if persp == 0u64 { (p * 64u64 + sq) * TN_W } else { (((p + 6u64) % 12u64) * 64u64 + (sq ^ 56u64)) * TN_W }
+}
+
+// Two accumulators of 64 numbers per ply.
+@overflow(wrap)
+pub fn tiny_root(t: TinyNet, b: Board, mut acc: [i16]) {
+    for c in 0..2u64 {
+        for j in 0..TN_W { acc[c * TN_W + j] = t.b[j] }
+        for sq in 0..64u64 {
+            let pc = b.mailbox[sq]
+            if pc != NO_PIECE {
+                let r = tiny_row(c, pc, sq)
+                for j in 0..TN_W { acc[c * TN_W + j] += t.row[r + j].to_i16() }
+            }
+        }
+    }
+}
+
+@inline(always)
+fn tw(row: [i8], at: u64, j: u64) -> simd<i16, 16> { std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(row, at + j)) }
+
+@inline(always)
+@overflow(wrap)
+pub fn tiny_step(t: TinyNet, mut acc: [i16], ply: u64, d: AccMoveDelta) {
+    let row = t.row.view_of()
+    let from = ply * 2u64 * TN_W
+    for c in 0..2u64 {
+        let src = from + c * TN_W
+        let dst = src + 2u64 * TN_W
+        let r0 = if d.num_rem > 0u8 { tiny_row(c, d.rem_pc[0], d.rem_sq[0].to_u64()) } else { 0u64 }
+        let a0 = if d.num_rem > 0u8 { tiny_row(c, d.add_pc[0], d.add_sq[0].to_u64()) } else { 0u64 }
+        let j: u64 = 0u64
+        while j < TN_W {
+            let v = std.simd.i16x16.wrapping_add(std.simd.i16x16.wrapping_sub(std.simd.i16x16.load_slice(acc, src + j), tw(row, r0, j)), tw(row, a0, j))
+            if d.num_rem == 2u8 { v = std.simd.i16x16.wrapping_sub(v, tw(row, tiny_row(c, d.rem_pc[1], d.rem_sq[1].to_u64()), j)) }
+            if d.num_add == 2u8 { v = std.simd.i16x16.wrapping_add(v, tw(row, tiny_row(c, d.add_pc[1], d.add_sq[1].to_u64()), j)) }
+            std.simd.i16x16.store_slice(v, mut acc, dst + j)
+            j += 16u64
+        }
+    }
+}
+
+// (floor, middle, ceiling) in centipawns for the side to move.
+@inline(always)
+@overflow(wrap)
+pub fn tiny_ask(t: TinyNet, acc: [i16], ply: u64, b: Board) -> (i32, i32, i32) {
+    let n = b.occ[2].popcount()
+    let bucket = if n <= 2u64 { 0u64 } else { std.num.min<u64>((n - 2u64) / 4u64, 7u64) }
+    let at = ply * 2u64 * TN_W
+    let us = b.side.to_u64()
+    let own = acc[(at + us * TN_W)..(at + us * TN_W + 64u64)]
+    let opp = acc[(at + (us ^ 1u64) * TN_W)..(at + (us ^ 1u64) * TN_W + 64u64)]
+    let w = t.out.view_of()[(bucket * 384u64)..(bucket * 384u64 + 384u64)]
+    let lo = std.simd.i32x8.splat(0i32)
+    let mi = lo
+    let hi = lo
+    let zero = std.simd.i16x16.splat(0i16)
+    let cap = std.simd.i16x16.splat(127i16)
+    let j: u64 = 0u64
+    while j < 64u64 {
+        let x = std.simd.i16x16.min(std.simd.i16x16.max(std.simd.i16x16.load_slice(own, j), zero), cap)
+        let y = std.simd.i16x16.min(std.simd.i16x16.max(std.simd.i16x16.load_slice(opp, j), zero), cap)
+        let xx = x * x
+        let yy = y * y
+        lo = std.simd.i32x8.wrapping_add(lo, std.simd.i32x8.wrapping_add(std.simd.i16x16.madd(xx, std.simd.i16x16.load_slice(w, j)), std.simd.i16x16.madd(yy, std.simd.i16x16.load_slice(w, 64u64 + j))))
+        mi = std.simd.i32x8.wrapping_add(mi, std.simd.i32x8.wrapping_add(std.simd.i16x16.madd(xx, std.simd.i16x16.load_slice(w, 128u64 + j)), std.simd.i16x16.madd(yy, std.simd.i16x16.load_slice(w, 192u64 + j))))
+        hi = std.simd.i32x8.wrapping_add(hi, std.simd.i32x8.wrapping_add(std.simd.i16x16.madd(xx, std.simd.i16x16.load_slice(w, 256u64 + j)), std.simd.i16x16.madd(yy, std.simd.i16x16.load_slice(w, 320u64 + j))))
+        j += 16u64
+    }
+    let k = bucket * 3u64
+    (
+        (std.simd.f32x8.reduce_add(std.simd.i32x8.to_f32(lo)) * t.scale + t.ob[k]).to_i32(),
+        (std.simd.f32x8.reduce_add(std.simd.i32x8.to_f32(mi)) * t.scale + t.ob[k + 1u64]).to_i32(),
+        (std.simd.f32x8.reduce_add(std.simd.i32x8.to_f32(hi)) * t.scale + t.ob[k + 2u64]).to_i32(),
+    )
+}

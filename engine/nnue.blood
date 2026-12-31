@@ -75,6 +75,7 @@ pub struct CrimsonNet {
     pub pol_v_b: Vec<i32>,       // v8/v9: 256
     pub deep: DeepHead,          // CRMN0010 only
     pub grid: GridNet,           // attack layer, when the file carries one
+    pub tiny: TinyNet,           // floor-and-ceiling network, likewise
 }
 
 pub fn CrimsonNet.empty() -> CrimsonNet {
@@ -108,6 +109,7 @@ pub fn CrimsonNet.empty() -> CrimsonNet {
         pol_v_b: Vec.new<i32>(),
         deep: DeepHead.empty(),
         grid: GridNet.empty(),
+        tiny: TinyNet.empty(),
     }
 }
 
@@ -344,7 +346,16 @@ pub fn CrimsonNet.load(path: str) -> CrimsonNet needs { std.sys.Fs } {
         pol_v_b,
         deep: DeepHead.empty(),
         grid: if is_v8 && ft_out == 512u64 { GridNet.read(d, expected) } else { GridNet.empty() },
+        tiny: find_tiny(d, expected),
     }
+}
+
+// The tiny network comes after the attack layer if there is one, and right after the main tables if there is not.
+@overflow(wrap)
+fn find_tiny(d: [u8], end: u64) -> TinyNet {
+    let t = TinyNet.read(d, end)
+    if t.loaded { return t }
+    TinyNet.read(d, end + 16u64 + 1024u64 * GR_D + 13u64 * 64u64 * GR_D + GR_H * 512u64 + 4u64 * (GR_H * 32u64 + 8u64 * GR_H * 2u64 + 8u64 * GR_N))
 }
 
 // CRMN0010: header (magic, version, king buckets, transformer width, activation kind, activations, 0), transformer, deep head.
@@ -1825,6 +1836,7 @@ test "incremental accumulator matches full refresh bit-for-bit" {
         pol_v_b: Vec.new<i32>(),
         deep: DeepHead.empty(),
         grid: GridNet.empty(),
+        tiny: TinyNet.empty(),
     }
 
     let b = Board.from_fen("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1", z)
