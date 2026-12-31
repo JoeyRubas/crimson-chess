@@ -74,7 +74,7 @@ pub struct SearchWorker {
     pub limits: SearchLimits,
     pub flags: InsightFlags,
     pub thread_id: u64,
-    pub prm: [i32; 74],
+    pub prm: [i32; 83],
 
     pub acc: AccStack,
 
@@ -89,6 +89,9 @@ pub struct SearchWorker {
     pub ss_cont: [u64; 144],            // continuation-history block of the move made at this ply
     pub ss_hidx: [u64; 144],            // butterfly index of the quiet move made at this ply
     pub excluded: [u32; 130],
+    pub ss_red: [i32; 144],             // plies taken off the move made at this ply
+    pub cut_cnt: [i32; 144],            // how many nodes at this ply have failed high under the current grandparent
+    pub low_hist: Vec<i16>,             // first four plies * from * to, forgotten after every search
 
     pub killers: [u32; 264],
     pub countermoves: Vec<u32>,         // 4096
@@ -151,6 +154,9 @@ pub fn SearchWorker.new(thread_id: u64, flags: InsightFlags) -> SearchWorker {
         ss_cont: [NO_CONT; 144],
         ss_hidx: [NO_HIDX; 144],
         excluded: [MOVE_NONE; 130],
+        ss_red: [0i32; 144],
+        cut_cnt: [0i32; 144],
+        low_hist: Vec.filled<i16>(16384u64, 0i16),
         killers: [MOVE_NONE; 264],
         countermoves: Vec.filled<u32>(4096u64, MOVE_NONE),
         history: Vec.filled<i16>(32768u64, 0i16),
@@ -479,6 +485,7 @@ fn score_quiets(mut w: SearchWorker, b: Board, thr: Threats, ph: u64, ply: u64) 
     let kb = w.prm[P_ORD_KILL]
     let esc = w.prm[P_ORD_ESC]
     let ent = w.prm[P_ORD_ENT]
+    let low = ply < 4u64 && w.prm[P_X_LOWPLY] == 1i32
     let n = w.quiet_lists[ply].len
     for i in 0..n {
         let m = w.quiet_lists[ply].moves[i]
@@ -497,6 +504,7 @@ fn score_quiets(mut w: SearchWorker, b: Board, thr: Threats, ph: u64, ply: u64) 
         if m == k1 { s += kb }
         else if m == k2 { s += (kb * 3i32) / 4i32 }
         if m == cm { s += kb / 2i32 }
+        if low { s += (w.low_hist[ply * 4096u64 + (m & 4095u32).to_u64()].to_i32() * 8i32) / (1i32 + 2i32 * ply.to_i32()) }
         w.quiet_lists[ply].scores[i] = s
     }
 }
@@ -646,6 +654,7 @@ fn qsearch(
             best_score = ttp.score
         }
         if best_score >= beta {
+            if w.prm[P_X_QSB] == 1i32 && best_score < SCORE_MATE_IN_MAX && beta > -SCORE_MATE_IN_MAX { best_score = (best_score + beta) / 2i32 }
             if !ttp.hit {
                 tt.store(b.hash, MOVE_NONE, best_score, raw_eval, 0i32, TT_LOWER, false, ply.to_i32())
             }
@@ -781,6 +790,9 @@ fn alphabeta(
     }
     w.killers[(ply + 1u64) * 2u64] = MOVE_NONE
     w.killers[(ply + 1u64) * 2u64 + 1u64] = MOVE_NONE
+    w.cut_cnt[sp + 2u64] = 0i32
+    let prior_red = w.ss_red[sp - 1u64]
+    w.ss_red[sp - 1u64] = 0i32
 
     let excl = w.excluded[ply]
     let has_excl = excl != MOVE_NONE
@@ -791,6 +803,13 @@ fn alphabeta(
 
     if !is_pv && !has_excl && ttp.hit && ttp.depth >= depth && b.halfmove < 90u8
         && (ttp.bound & (if ttp.score >= beta { TT_LOWER } else { TT_UPPER })) != 0u8 {
+        let tm = ttp.best_move
+        if w.prm[P_X_TTHIST] == 1i32 && ttp.score >= beta && tm != MOVE_NONE && !move_is_capture(tm) && !move_is_promo(tm) {
+            let tpc = b.mailbox[move_from(tm)]
+            if tpc != NO_PIECE && tpc / 6u8 == b.side {
+                update_cont(mut w, tpc.to_u64() * 64u64 + move_to(tm), sp, stat_bonus(w, depth))
+            }
+        }
         return ttp.score
     }
 
@@ -835,12 +854,19 @@ fn alphabeta(
     }
     let opp_worse = !in_chk && w.ss_eval[sp - 1u64] != SCORE_NONE && ev + w.ss_eval[sp - 1u64] > 1i32
 
+    // The parent guessed how much this move deserved before anyone had evaluated the position. Now we know better.
+    if w.prm[P_X_HIND] == 1i32 && prior_red > 0i32 && !in_chk && !has_excl && w.ss_eval[sp - 1u64] != SCORE_NONE {
+        if prior_red >= 3i32 && !opp_worse { depth += 1i32 }
+        else if depth >= 2i32 && ev + w.ss_eval[sp - 1u64] > 200i32 { depth -= 1i32 }
+    }
+
     // ---- Whole-node pruning ----
     if !is_pv && !in_chk && !has_excl {
         if depth <= 9i32 && est < SCORE_MATE_IN_MAX && beta > -SCORE_MATE_IN_MAX {
             let margin = w.prm[P_RFP_MUL] * depth
                 - (if improving { w.prm[P_RFP_IMP] } else { 0i32 })
                 - (if opp_worse { w.prm[P_RFP_WORSE] } else { 0i32 })
+                + (std.num.min<i32>(if corr < 0i32 { -corr } else { corr }, 100i32) * w.prm[P_RFP_CORR]) / 32i32
             if est - margin >= beta {
                 return beta + ((est - beta) * w.prm[P_RFP_BLEND]) / 1024i32
             }
@@ -882,6 +908,11 @@ fn alphabeta(
                 }
             }
         }
+    }
+
+    if w.prm[P_X_SPC] == 1i32 && !is_pv && !in_chk && !has_excl && ttp.hit && (ttp.bound & TT_LOWER) != 0u8 && ttp.depth >= depth - 4i32
+        && ttp.score >= beta + 400i32 && ttp.score < SCORE_MATE_IN_MAX && beta > -SCORE_MATE_IN_MAX {
+        return beta + 400i32
     }
 
     // Without a hash move this node is badly ordered: spend less on it now and come back with a better guess.
@@ -930,6 +961,7 @@ fn alphabeta(
     let best_score: i32 = -SCORE_INF
     let best_move: u32 = MOVE_NONE
     let moves_played: i32 = 0i32
+    let late: i32 = 0i32
     let q_hidx: [u64; 48] = [0u64; 48]
     let q_pcto: [u64; 48] = [0u64; 48]
     let q_cnt: u64 = 0u64
@@ -1017,7 +1049,7 @@ fn alphabeta(
         let undo = b.do_move(m, z)
         tt.warm(b.hash)
         let gives_chk = b.in_check(att)
-        let new_depth = depth - 1i32 + ext
+        let new_depth = depth - 1i32 + ext - late
         let score: i32 = 0i32
 
         // ---- Late move reductions ----
@@ -1028,10 +1060,13 @@ fn alphabeta(
             if !improving { r += w.prm[P_LMR_NIMP] }
             if gives_chk { r -= w.prm[P_LMR_CHK] }
             if tt_noisy && is_quiet { r += w.prm[P_LMR_TTCAP] }
+            if w.cut_cnt[sp + 1u64] > 2i32 { r += w.prm[P_LMR_CCNT] }
             r -= (hist * w.prm[P_LMR_HIST]) / 8192i32
             r -= (std.num.min<i32>(if corr < 0i32 { -corr } else { corr }, 100i32) * w.prm[P_LMR_CORR]) / 32i32
             let red_d = std.num.clamp<i32>(new_depth - r / 1024i32, 1i32, std.num.max<i32>(new_depth, 1i32))
+            w.ss_red[sp] = new_depth - red_d
             score = -alphabeta(mut w, mut b, red_d, -alpha - 1i32, -alpha, ply + 1u64, true, gives_chk, att, z, tt, net, stop_flag)
+            w.ss_red[sp] = 0i32
             if score > alpha && red_d < new_depth {
                 if score > best_score + w.prm[P_DD_A] + w.prm[P_DD_B] * new_depth { new_depth += 1i32 }
                 else if score < best_score + w.prm[P_DS_A] { new_depth -= 1i32 }
@@ -1072,6 +1107,7 @@ fn alphabeta(
                     w.pv_len[ply] = child_len + 1u64
                 }
                 if score >= beta {
+                    w.cut_cnt[sp] += 1i32
                     let bonus = stat_bonus(w, depth)
                     let malus = stat_malus(w, depth)
                     if is_quiet {
@@ -1085,6 +1121,14 @@ fn alphabeta(
                         for q in 0..q_cnt {
                             update_quiet(mut w, q_hidx[q], q_pcto[q], ph, sp, -malus)
                         }
+                        if ply < 4u64 {
+                            let row = ply * 4096u64
+                            w.low_hist[row + (hidx & 4095u64)] = grav(w.low_hist[row + (hidx & 4095u64)], bonus)
+                            for q in 0..q_cnt {
+                                let li = row + (q_hidx[q] & 4095u64)
+                                w.low_hist[li] = grav(w.low_hist[li], -malus)
+                            }
+                        }
                     } else {
                         w.cap_history[hidx] = grav(w.cap_history[hidx], bonus)
                     }
@@ -1094,6 +1138,7 @@ fn alphabeta(
                     break
                 }
                 alpha = score
+                if w.prm[P_X_ALDEP] == 1i32 && depth > 2i32 && depth < 14i32 && score < SCORE_MATE_IN_MAX { late = 1i32 }
             }
         }
 
@@ -1111,6 +1156,10 @@ fn alphabeta(
 
     if moves_played == 0i32 {
         return if has_excl { alpha } else if in_chk { -SCORE_MATE + ply.to_i32() } else { 0i32 }
+    }
+
+    if w.prm[P_X_FHB] == 1i32 && best_score >= beta && best_score < SCORE_MATE_IN_MAX && beta > -SCORE_MATE_IN_MAX {
+        best_score = (best_score * depth + beta) / (depth + 1i32)
     }
 
     // Nothing worked against the opponent's last quiet move, so that move deserves credit.
@@ -1194,7 +1243,10 @@ pub fn search_position(
         w.ss_move[i] = MOVE_NONE
         w.ss_cont[i] = NO_CONT
         w.ss_hidx[i] = NO_HIDX
+        w.ss_red[i] = 0i32
+        w.cut_cnt[i] = 0i32
     }
+    for i in 0..16384u64 { w.low_hist[i] = 0i16 }
 
     if net.loaded {
         acc_reset_root(mut w.acc, net, b)

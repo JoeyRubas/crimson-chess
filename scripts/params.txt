@@ -63,6 +63,8 @@ cor_cont           800     0  2500  110
 qs_fut             165    40   400   20
 qs_see             -30  -200    60   16
 asp_base            13     5    40    3
+lmr_ccnt            0     0  2500  120     # reduce more when the replies to our moves keep failing high
+rfp_corr            0     0    96    6     # wider pruning margin where the evaluation has been wrong lately
 evd_mul              8     0    30    3     # credit or blame the previous quiet move by how the static eval moved
 evd_off             40     0   120    6     # being on move is worth something: do not blame every move for it
 # Structural switches (step 0 = never tuned): compared by `crimson duel`, then fixed.
@@ -74,3 +76,10 @@ x_ttev               1     0     1    0     # reuse the hash table's static eval
 x_corr               1     0     1    0
 x_caplmr             1     0     1    0     # reduce winning captures outside tt_pv
 x_futsoft            1     0     1    0     # skipped moves raise the fail-soft score
+x_aldep              0     0     1    0     # once a move has raised alpha, search the rest one ply shallower
+x_tthist             0     0     1    0     # hash-table cutoffs also teach the continuation history
+x_fhb                0     0     1    0     # pull fail-high scores towards beta
+x_hind               0     0     1    0     # revisit the last reduction once this position's evaluation is known
+x_lowply             0     0     1    0     # separate move memory for the first four plies
+x_spc                0     0     1    0     # accept a slightly shallower hash entry that is far above beta
+x_qsb                0     0     1    0     # pull stand-pat cutoffs towards beta

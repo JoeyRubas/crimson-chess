@@ -3,7 +3,7 @@ namespace crimson
 // In-process self-play laboratory: two parameter sets of the same engine play paired games on every core, with no UCI
 // overhead. `duel` measures a difference; `spsa` (below) follows it.
 
-pub fn apply_params(mut prm: [i32; 74], spec: str) {
+pub fn apply_params(mut prm: [i32; 83], spec: str) {
     // "name=value,name=value"
     if spec.is_empty() || spec == "-" { return }
     let parts = spec.split(",")
@@ -171,6 +171,99 @@ pub fn run_duel(
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
+// Screening many ideas with the same games. For every pair each idea is given to one side at random and withheld from the
+// other, so all games inform all ideas at once: ten ideas cost as much as one, and interactions average out.
+// crimson screen <pairs> <nodes> <threads> <seed> <book> <net> <basespec> <idea=value,idea=value,...>
+
+struct Screen {
+    sum: Vec<f64>,
+    sq: f64,
+    done: u64,
+}
+
+@overflow(wrap)
+pub fn run_screen(
+    pairs: u64,
+    nodes: u64,
+    threads: u64,
+    seed: u64,
+    book_path: str,
+    net_path: str,
+    base_spec: str,
+    ideas: str,
+    att: AttackTables,
+    z: Zobrist,
+) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
+    let book = read_book(book_path)
+    let net = CrimsonNet.load(net_path)
+    let nb = book.len()
+    let nf = ideas.split(",").len()
+    let state = std.sync.Mutex.new(Screen { sum: Vec.filled<f64>(nf, 0.0f64), sq: 0.0f64, done: 0u64 })
+    let next = std.sync.Atomic.new<u64>(0u64)
+    let stop_flag = std.sync.Atomic.new<bool>(false)
+    let t0 = std.perf.now_ns()
+    let lim = SearchLimits.nodes(nodes)
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+        for tid in 0..threads {
+            let t = fork {
+                let list = ideas.split(",")
+                let base: [i32; 83] = PARAM_DEF
+                apply_params(mut base, base_spec)
+                let wa = SearchWorker.new(0u64, InsightFlags.all_on())
+                let wb = SearchWorker.new(0u64, InsightFlags.all_on())
+                let ta = TranspositionTable.new(8u64)
+                let tb = TranspositionTable.new(8u64)
+                let n: u64 = 0u64
+                while true {
+                    let k = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                    if k >= pairs { break }
+                    let rng = seed ^ (k + 1u64).wrapping_mul(0x9e3779b97f4a7c15u64)
+                    let start = Board.from_fen(book[splitmix64(mut rng) % nb], z)
+                    let bits = splitmix64(mut rng)
+                    wa.prm = base
+                    wb.prm = base
+                    for i in 0..nf {
+                        if ((bits >> i) & 1u64) != 0u64 { apply_params(mut wa.prm, list[i]) } else { apply_params(mut wb.prm, list[i]) }
+                    }
+                    let g1 = play_game(mut wa, mut wb, ta, tb, start, lim, att, z, net, net, stop_flag)
+                    let g2 = play_game(mut wb, mut wa, tb, ta, start, lim, att, z, net, net, stop_flag)
+                    let y = (g1.to_i32() - g2.to_i32()).to_f64() / 4.0f64
+                    let report: u64 = 0u64
+                    state.with { mut st =>
+                        for i in 0..nf { st.sum[i] += if ((bits >> i) & 1u64) != 0u64 { y } else { -y } }
+                        st.sq += y * y
+                        st.done += 1u64
+                        report = st.done
+                    }
+                    n += 1u64
+                    if (report % 1000u64) == 0u64 || report == pairs {
+                        let out = std.bytes.Bytes.with_capacity(2048u64)
+                        state.with { mut st =>
+                            let c = st.done.to_f64()
+                            let er = (1.96f64 * std.f64.sqrt(st.sq / c / c) * 694.87f64 * 10.0f64).to_i64()
+                            out.push_str("screen games=${st.done * 2u64} secs=${(std.perf.now_ns() - t0) / 1000000000u64} elo_x10 +/- $er |")
+                            for i in 0..nf {
+                                out.push_str(" ${list[i]}: ")
+                                out.push_i64((st.sum[i] / c * 6948.7f64).to_i64())
+                            }
+                            out.push_byte(10u8)
+                        }
+                        let _ = std.sys.Stdio.write_out(out.to_str() ?? "") catch { _ => () }
+                    }
+                }
+                n
+            }
+            tasks.push_linear(move t)
+        }
+        std.Vec.drain_with(move tasks) { move t =>
+            let _ = std.tasks.Task.join_ok(move t)
+        }
+    }
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
 // The mine: one self-play stream that feeds two learners.
 //   * Search tuning: every pair of games compares theta + delta with theta - delta (simultaneous perturbation), and the
 //     result nudges all parameters at once.
@@ -281,7 +374,7 @@ pub fn run_mine(
     z: Zobrist,
 ) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
     let net = CrimsonNet.load(net_path)
-    let start_prm: [i32; 74] = PARAM_DEF
+    let start_prm: [i32; 83] = PARAM_DEF
     apply_params(mut start_prm, spec)
     let theta = Vec.filled<f64>(NP, 0.0f64)
     for i in 0..NP { theta[i] = start_prm[i].to_f64() }
@@ -313,7 +406,7 @@ pub fn run_mine(
                 let buf = std.bytes.Bytes.with_capacity(262144u64)
                 let pend = Vec.with_capacity<PendingSample>(360u64)
                 let base = Vec.filled<f64>(NP, 0.0f64)
-                let flips: [i32; 74] = [0i32; 74]
+                let flips: [i32; 83] = [0i32; 83]
                 let n: u64 = 0u64
                 while true {
                     let k = next.fetch_add(1u64, std.sync.Ordering.Relaxed)

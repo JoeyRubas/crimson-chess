@@ -25,6 +25,12 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
                 std.num.parse_u64(args[7]) ?? 0u64, args[8] == "1", if args.len() > 9u64 { args[9] } else { "-" }, att, z)
             return
         }
+        if args.len() > 8u64 && args[0] == "screen" {
+            // crimson screen <pairs> <nodes> <threads> <seed> <book> <net> <basespec> <idea=value,...>
+            run_screen(std.num.parse_u64(args[1]) ?? 100u64, std.num.parse_u64(args[2]) ?? 5000u64, std.num.parse_u64(args[3]) ?? 2u64,
+                std.num.parse_u64(args[4]) ?? 1u64, args[5], args[6], args[7], args[8], att, z)
+            return
+        }
         if args.len() > 5u64 && args[0] == "label" {
             // crimson label <in> <out> <nodes> <threads> <net> [max_records] [spec]
             run_label(args[1], args[2], std.num.parse_u64(args[3]) ?? 1000u64, std.num.parse_u64(args[4]) ?? 2u64, args[5],
