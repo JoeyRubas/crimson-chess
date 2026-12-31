@@ -202,6 +202,22 @@ class FieldSum(nn.Module):
         h = (f * s.v[tok, sq]).sum(1)
         return s.o(torch.relu(s.c(h if x is None else torch.cat([h, x], 1))))[:, 0]
 
+class Grid(nn.Module):
+    """Count-based field in a shape the CPU likes: channels come in groups of g, each group is summed into one output, which is
+    what a 4-way dot-product instruction does for free. head: "lin" one weight per output and piece-count bucket, "mlp" 32 neurons."""
+    def __init__(s, d=32, g=4, head="mlp", extra=0, occ_only=False, act="clamp"):
+        super().__init__(); s.u = nn.Parameter(torch.randn(12, d) * .3); s.b = nn.Parameter(torch.zeros(d)); s.v = nn.Parameter(torch.randn(13, 64, d) * .05)
+        s.g, s.occ, s.n, s.act = g, occ_only, d // g, act; s.lin = nn.Parameter(torch.zeros(8, s.n)); s.head = head
+        if head == "mlp": s.c = nn.Linear(s.n + extra, 32); s.o = nn.Linear(32, 1); nn.init.zeros_(s.o.weight); nn.init.zeros_(s.o.bias)
+    def forward(s, tok, mp, bkt, x=None):
+        f = mp.sum(1).transpose(1, 2) @ s.u + s.b                       # attackers of each type, counted up to two
+        f = f.clamp(0, 1) if s.act == "clamp" else torch.relu(f)
+        h = f * s.v[tok, sq]
+        if s.occ: h = h * (tok > 0).unsqueeze(-1)
+        h = h.sum(1).view(len(tok), s.n, s.g).sum(-1)
+        r = (h * s.lin[bkt]).sum(1)
+        return r if s.head == "lin" else r + s.o(torch.relu(s.c(h if x is None else torch.cat([h, x], 1))))[:, 0]
+
 def blend(L): return p.lam * torch.sigmoid(L[:, 0].float()) + (1 - p.lam) * L[:, 2].float()
 
 def run2(name, net, feed, steps, bs, lr=3e-3):
@@ -235,3 +251,17 @@ n = FieldSum(64, 32, nx).to(dev); run2("fieldsum64: the same with 64 channels", 
 n = Field(8, 32, 1, nx).to(dev); run2("field8: every square keeps its 8 values", n, lambda t, m, e, s: n(t, maps(m), X(s)), S, B)
 n = Attn(64, 4, 1).to(dev); run2("attn1: one small attention layer", n, lambda t, m, e, s: n(t), S, B // 4, 2e-3)
 n = Attn(64, 4, 3).to(dev); run2("attn3: three small attention layers", n, lambda t, m, e, s: n(t), S, B // 4, 2e-3)
+
+z16 = lambda s: (F.linear((s[6][:, :m.half]), m.l1_w, m.l1_b) + s[2] @ m.tension_l2_w).clamp(0, 1)
+Y = lambda s: torch.cat([z16(s), s[1].unsqueeze(1) / 2, F.one_hot(s[3], 8).float()], 1); ny = 16 + 9
+def grid(name, info, d, g, head, extra, x, **k):
+    n = Grid(d, g, head, extra, **k).to(dev); run2(f"{name}: {info}", n, lambda t, mp, e, s: n(t, maps(mp), s[3], None if x is None else x(s)), S, B)
+grid("g16full", "16 fields, 16 sums, 32 neurons that also see the network", 16, 1, "mlp", nx, X)
+grid("g16small", "the same, neurons see only the 16 hidden units", 16, 1, "mlp", ny, Y)
+grid("g16alone", "the same, neurons see nothing else", 16, 1, "mlp", 0, None)
+grid("g16lin", "16 sums, straight to the output", 16, 1, "lin", 0, None)
+grid("g32x8", "32 fields, 8 sums, small", 32, 4, "mlp", ny, Y)
+grid("g64x16", "64 fields, 16 sums, small", 64, 4, "mlp", ny, Y)
+grid("g64x16lin", "64 fields, 16 sums, straight to the output", 64, 4, "lin", 0, None)
+grid("g64x16occ", "64 fields, 16 sums, occupied squares only, small", 64, 4, "mlp", ny, Y, occ_only=True)
+grid("g64x16relu", "64 fields, 16 sums, no ceiling, small", 64, 4, "mlp", ny, Y, act="relu")
