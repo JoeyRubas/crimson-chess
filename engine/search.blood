@@ -49,7 +49,7 @@ pub fn SearchLimits.nodes(n: u64) -> SearchLimits {
 // How much of the clock one move may use: (aim, ceiling). Units are whatever the clock counts: milliseconds in a real
 // game, nodes in the laboratory, where games under a clock stay repeatable and do not care how busy the machine is.
 @overflow(wrap)
-pub fn allot(prm: [i32; 120], avail: u64, inc: u64, movestogo: u64) -> (u64, u64) {
+pub fn allot(prm: [i32; 124], avail: u64, inc: u64, movestogo: u64) -> (u64, u64) {
     let base = (if movestogo > 0u64 { avail / (movestogo + 1u64) } else { (avail * 10u64) / prm[P_TM_DIV].to_u64() }) + (inc * prm[P_TM_INC].to_u64()) / 100u64
     let soft = std.num.min<u64>(base, avail / 3u64 + 1u64)
     let hard = std.num.min<u64>((base * prm[P_TM_HARD].to_u64()) / 100u64, (avail * 4u64) / 5u64 + 1u64)
@@ -85,7 +85,7 @@ pub struct SearchWorker {
     pub limits: SearchLimits,
     pub flags: InsightFlags,
     pub thread_id: u64,
-    pub prm: [i32; 120],
+    pub prm: [i32; 124],
 
     pub acc: AccStack,
 
@@ -579,8 +579,8 @@ fn adjust_eval(raw: i32, corr: i32, halfmove: u8) -> i32 {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// The judge: a tiny network, trained on randomised trials of the engine's own shortcuts (train/judge.py), that says how
-// likely it is that a late move matters. Its first layer is split into a part that is the same for every move of a node
+// The judge: a tiny network, trained on randomised trials of the engine's own shortcuts (train/judge.py), that says what
+// one more ply on a late move would buy. Its first layer is split into a part that is the same for every move of a node
 // and a small part per move.
 
 @derive(Copy)
@@ -632,7 +632,7 @@ fn judge_node(w: SearchWorker, sp: u64, ply: u64, new_depth: i32, alpha: i32, ev
     Bench { sum, ready: true, alpha, lnd, kind: if is_pv { 3u64 } else if tt_pv { 2u64 } else if cutnode { 1u64 } else { 0u64 } }
 }
 
-// Log-odds, in 1024ths, that this move beats the window when searched to full depth.
+// Logarithm, in 1024ths, of how many moves that matter one more ply on moves like this one uncovers per node.
 @inline(always)
 @overflow(wrap)
 fn judge_move(w: SearchWorker, bn: Bench, nth: i32, hist: i32, short: i32, cuts: i32, is_quiet: bool, gives_chk: bool, killer: bool, losing: bool, pawn: bool) -> i32 {
@@ -654,15 +654,14 @@ fn judge_move(w: SearchWorker, bn: Bench, nth: i32, hist: i32, short: i32, cuts:
     out >> 10i32
 }
 
-// The hand-made formula spends a certain average depth on each kind of node. That average stays; the judge only decides
-// which of its moves get it.
+// Search a late move to the depth where one more ply stops being worth its price. The verdict is the logarithm of that
+// worth (moves that matter found per node), so the answer is a straight line in it. judge_gain blends it with the formula.
 @inline(always)
 @overflow(wrap)
-fn judged_reduction(w: SearchWorker, bn: Bench, verdict: i32) -> i32 {
-    let k = bn.kind * 4u64
-    let mean_r = J_CLASS[k] + (J_CLASS[k + 1u64] * bn.lnd) / 64i32
-    let mean_v = J_CLASS[k + 2u64] + (J_CLASS[k + 3u64] * bn.lnd) / 64i32
-    mean_r + ((mean_v - verdict) * w.prm[P_JUDGE_GAIN]) / 1024i32
+fn judged_reduction(w: SearchWorker, bn: Bench, new_depth: i32, verdict: i32, hand: i32) -> i32 {
+    let k = bn.kind * 3u64
+    let r = J_CLASS[k] + J_CLASS[k + 1u64] * new_depth - (J_CLASS[k + 2u64] * verdict) / 1024i32 + w.prm[P_JO_ALL + bn.kind]
+    hand + ((r - hand) * w.prm[P_JUDGE_GAIN]) / 1024i32
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1445,11 +1444,10 @@ fn alphabeta(
                 w.audit_buf.push_u32_le(std.num.min<u64>(c_mid, 4000000000u64).to_u32())
             }
         } else if depth >= 2i32 && moves_played > (if is_root { 2i32 } else { 1i32 }) && (is_quiet || pk.stage == ST_LOSING || (!tt_pv && w.prm[P_X_CAPLMR] == 1i32)) {
-            if judging && w.prm[P_JUDGE_GAIN] > 0i32 && moves_played >= 2i32 && best_score > -SCORE_MATE_IN_MAX {
+            r = reduction(w, r, sp, is_pv, tt_pv, cutnode, improving, gives_chk, tt_noisy, is_quiet, in_chk, hist, corr, heat, alpha - ev)
+            if judging && w.prm[P_JUDGE_GAIN] > 0i32 && new_depth >= 2i32 && best_score > -SCORE_MATE_IN_MAX {
                 if !bn.ready || bn.alpha != alpha { bn = judge_node(w, sp, ply, new_depth, alpha, ev, heat + w.prm[P_HEAT_MID], corr, ttp, pieces, node_flags, tt_noisy, in_chk, is_pv, tt_move != MOVE_NONE) }
-                r = judged_reduction(w, bn, judge_move(w, bn, seen, hist, alpha - best_score, w.cut_cnt[sp + 1u64], is_quiet, gives_chk, w.killers[ply * 2u64] == m || w.killers[ply * 2u64 + 1u64] == m, pk.stage == ST_LOSING, pc % 6u8 == 0u8))
-            } else {
-                r = reduction(w, r, sp, is_pv, tt_pv, cutnode, improving, gives_chk, tt_noisy, is_quiet, in_chk, hist, corr, heat, alpha - ev)
+                r = judged_reduction(w, bn, new_depth, judge_move(w, bn, seen, hist, alpha - best_score, w.cut_cnt[sp + 1u64], is_quiet, gives_chk, w.killers[ply * 2u64] == m || w.killers[ply * 2u64 + 1u64] == m, pk.stage == ST_LOSING, pc % 6u8 == 0u8), r)
             }
             if is_quiet && w.prm[P_LMR_THR] != 0i32 {
                 let pt = piece_type(pc)
