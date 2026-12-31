@@ -74,7 +74,7 @@ pub struct SearchWorker {
     pub limits: SearchLimits,
     pub flags: InsightFlags,
     pub thread_id: u64,
-    pub prm: [i32; 83],
+    pub prm: [i32; 93],
 
     pub acc: AccStack,
 
@@ -294,6 +294,44 @@ fn threats_by(b: Board, side: u8, att: AttackTables) -> Threats {
     Threats { all, pawn, minor, rook }
 }
 
+// Squares from which each of our piece types would give check, or hit something worth more than itself.
+@derive(Copy)
+struct Targets {
+    chk: [u64; 6],
+    hit: [u64; 6],
+}
+
+@inline(always)
+@overflow(wrap)
+fn targets_for(b: Board, att: AttackTables) -> Targets {
+    let us = b.side
+    let them = (us ^ 1u8).to_u64()
+    let occ = b.occ[2]
+    let k = b.king_sq[them].to_u64()
+    let kd = att.bishop_attacks(k, occ)
+    let kl = att.rook_attacks(k, occ)
+    let base = them * 6u64
+    let q = b.pieces[base + 4u64]
+    let r = b.pieces[base + 3u64]
+    let n_hit: u64 = 0u64
+    let b_hit: u64 = 0u64
+    let r_hit: u64 = 0u64
+    let x = q | r
+    while x != 0u64 {
+        let s = pop_lsb(mut x)
+        n_hit |= att.knight[s]
+        b_hit |= att.bishop_attacks(s, occ)
+    }
+    let y = q
+    while y != 0u64 { r_hit |= att.rook_attacks(pop_lsb(mut y), occ) }
+    let v = q | r | b.pieces[base + 1u64] | b.pieces[base + 2u64]
+    let kb = 1u64 << k
+    // A white pawn attacks upwards, so it hits v from the squares below v.
+    let p_hit = if us == WHITE { ((v & 0xfefefefefefefefeu64) >> 9u64) | ((v & 0x7f7f7f7f7f7f7f7fu64) >> 7u64) } else { ((v & 0xfefefefefefefefeu64) << 7u64) | ((v & 0x7f7f7f7f7f7f7f7fu64) << 9u64) }
+    let p_chk = if us == WHITE { ((kb & 0xfefefefefefefefeu64) >> 9u64) | ((kb & 0x7f7f7f7f7f7f7f7fu64) >> 7u64) } else { ((kb & 0xfefefefefefefefeu64) << 7u64) | ((kb & 0x7f7f7f7f7f7f7f7fu64) << 9u64) }
+    Targets { chk: [p_chk, att.knight[k], kd, kl, kd | kl, 0u64], hit: [p_hit, n_hit, b_hit, r_hit, 0u64, 0u64] }
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // History tables
 
@@ -476,7 +514,7 @@ fn score_noisy(mut w: SearchWorker, b: Board, ply: u64) {
 
 @inline(always)
 @overflow(wrap)
-fn score_quiets(mut w: SearchWorker, b: Board, thr: Threats, ph: u64, ply: u64) {
+fn score_quiets(mut w: SearchWorker, b: Board, thr: Threats, tgt: Targets, ph: u64, ply: u64) {
     let sp = ply + SS
     let k1 = w.killers[ply * 2u64]
     let k2 = w.killers[ply * 2u64 + 1u64]
@@ -501,6 +539,8 @@ fn score_quiets(mut w: SearchWorker, b: Board, thr: Threats, ph: u64, ply: u64) 
         let danger = if pt == PT_KNIGHT || pt == PT_BISHOP { thr.pawn } else if pt == PT_ROOK { thr.minor } else if pt == PT_QUEEN { thr.rook } else { 0u64 }
         if ((danger >> from) & 1u64) != 0u64 { s += esc }
         if ((danger >> to) & 1u64) != 0u64 { s -= ent }
+        if ((tgt.chk[pt] >> to) & 1u64) != 0u64 { s += w.prm[P_ORD_CHK] }
+        if ((tgt.hit[pt] >> to) & 1u64) != 0u64 { s += w.prm[P_ORD_THR] }
         if m == k1 { s += kb }
         else if m == k2 { s += (kb * 3i32) / 4i32 }
         if m == cm { s += kb / 2i32 }
@@ -511,7 +551,7 @@ fn score_quiets(mut w: SearchWorker, b: Board, thr: Threats, ph: u64, ply: u64) 
 
 @inline(always)
 @overflow(wrap)
-fn next_move(mut w: SearchWorker, mut pk: Picker, b: Board, thr: Threats, ph: u64, ply: u64, att: AttackTables) -> u32 {
+fn next_move(mut w: SearchWorker, mut pk: Picker, b: Board, thr: Threats, mut tgt: Targets, ph: u64, ply: u64, att: AttackTables) -> u32 {
     while true {
         if pk.stage == ST_QUIET {
             if pk.skip_quiets || pk.i >= pk.n {
@@ -557,7 +597,8 @@ fn next_move(mut w: SearchWorker, mut pk: Picker, b: Board, thr: Threats, ph: u6
                 continue
             }
             gen_moves(b, att, GEN_QUIET, mut w.quiet_lists[ply])
-            score_quiets(mut w, b, thr, ph, ply)
+            tgt = targets_for(b, att)
+            score_quiets(mut w, b, thr, tgt, ph, ply)
             pk.i = 0u64
             pk.n = w.quiet_lists[ply].len
             pk.stage = ST_QUIET
@@ -697,7 +738,7 @@ fn qsearch(
 
         if best_score > -SCORE_MATE_IN_MAX {
             if in_chk {
-                if is_quiet && quiet_evasions >= 1i32 { continue }
+                if is_quiet && quiet_evasions >= w.prm[P_QS_EVAS] { continue }
             } else {
                 if !move_is_promo(m) {
                     let fut = fut_base + see_val(victim_type(b, m))
@@ -862,7 +903,7 @@ fn alphabeta(
 
     // ---- Whole-node pruning ----
     if !is_pv && !in_chk && !has_excl {
-        if depth <= 9i32 && est < SCORE_MATE_IN_MAX && beta > -SCORE_MATE_IN_MAX {
+        if depth <= w.prm[P_RFP_DEP] && est < SCORE_MATE_IN_MAX && beta > -SCORE_MATE_IN_MAX {
             let margin = w.prm[P_RFP_MUL] * depth
                 - (if improving { w.prm[P_RFP_IMP] } else { 0i32 })
                 - (if opp_worse { w.prm[P_RFP_WORSE] } else { 0i32 })
@@ -879,6 +920,7 @@ fn alphabeta(
         }
 
         if depth >= 2i32 && est >= beta && ev + w.prm[P_NMP_DM] * depth - w.prm[P_NMP_OFF] >= beta
+            && (cutnode || w.prm[P_X_NMPCUT] == 0i32)
             && ply >= w.nmp_min_ply && w.ss_move[sp - 1u64] != MOVE_NONE && beta > -SCORE_MATE_IN_MAX
             && b.has_non_pawn_material(b.side) {
             let r = (w.prm[P_NMP_BASE] + w.prm[P_NMP_DEP] * depth) / 1024i32
@@ -916,7 +958,8 @@ fn alphabeta(
     }
 
     // Without a hash move this node is badly ordered: spend less on it now and come back with a better guess.
-    if !has_excl && ttp.best_move == MOVE_NONE && depth >= 4i32 && (is_pv || cutnode) {
+    if !has_excl && depth >= 4i32 && (is_pv || cutnode)
+        && (ttp.best_move == MOVE_NONE || (w.prm[P_X_IIR2] == 1i32 && ttp.depth + 4i32 < depth)) {
         depth -= 1i32
     }
 
@@ -956,6 +999,7 @@ fn alphabeta(
     let ph = (b.pawn_hash & PAWN_HIST_MASK) * 768u64
     let us = b.side
     let has_pieces = b.has_non_pawn_material(us)
+    let tgt = Targets { chk: [0u64; 6], hit: [0u64; 6] }
     let pk = Picker { stage: ST_TT, tt_move, i: 0u64, n: 0u64, bad: 0u64, bi: 0u64, skip_quiets: false }
 
     let best_score: i32 = -SCORE_INF
@@ -969,7 +1013,7 @@ fn alphabeta(
     let c_cnt: u64 = 0u64
 
     while true {
-        let m = next_move(mut w, mut pk, b, thr, ph, ply, att)
+        let m = next_move(mut w, mut pk, b, thr, mut tgt, ph, ply, att)
         if m == MOVE_NONE { break }
         if m == excl { continue }
 
@@ -996,7 +1040,7 @@ fn alphabeta(
                 if moves_played * 1024i32 > (if improving { lim } else { (lim * w.prm[P_LMP_NIMP]) / 1024i32 }) {
                     if !in_chk || w.prm[P_X_EVLMP] == 1i32 { pk.skip_quiets = true }
                 }
-                if !in_chk && lmr_d <= 8i32 {
+                if !in_chk && lmr_d <= w.prm[P_FUT_DEP] {
                     let fut = ev + w.prm[P_FUT_BASE] + w.prm[P_FUT_MUL] * lmr_d + (hist * w.prm[P_FUT_HIST]) / 16384i32
                     if fut <= alpha {
                         if fut > best_score && w.prm[P_X_FUTSOFT] == 1i32 { best_score = fut }
@@ -1017,7 +1061,7 @@ fn alphabeta(
 
         // ---- Extensions: is the hash move the only good one? ----
         let ext: i32 = 0i32
-        if !is_root && m == tt_move && !has_excl && depth >= 7i32 && ttp.depth >= depth - 3i32
+        if !is_root && m == tt_move && !has_excl && depth >= w.prm[P_SE_MIN] && ttp.depth >= depth - 3i32
             && (ttp.bound & TT_LOWER) != 0u8 && ttp.score > -SCORE_MATE_IN_MAX && ttp.score < SCORE_MATE_IN_MAX
             && ply.to_i32() < w.root_depth * 2i32 {
             let s_beta = ttp.score - (depth * w.prm[P_SE_MUL]) / 64i32
@@ -1061,6 +1105,11 @@ fn alphabeta(
             if gives_chk { r -= w.prm[P_LMR_CHK] }
             if tt_noisy && is_quiet { r += w.prm[P_LMR_TTCAP] }
             if w.cut_cnt[sp + 1u64] > 2i32 { r += w.prm[P_LMR_CCNT] }
+            if is_quiet && w.prm[P_LMR_THR] != 0i32 {
+                let pt = piece_type(pc)
+                let danger = if pt == PT_KNIGHT || pt == PT_BISHOP { thr.pawn } else if pt == PT_ROOK { thr.minor } else if pt == PT_QUEEN { thr.rook } else { 0u64 }
+                if ((tgt.hit[pt] >> move_to(m)) & 1u64) != 0u64 || ((danger >> move_from(m)) & 1u64) != 0u64 { r -= w.prm[P_LMR_THR] }
+            }
             r -= (hist * w.prm[P_LMR_HIST]) / 8192i32
             r -= (std.num.min<i32>(if corr < 0i32 { -corr } else { corr }, 100i32) * w.prm[P_LMR_CORR]) / 32i32
             let red_d = std.num.clamp<i32>(new_depth - r / 1024i32, 1i32, std.num.max<i32>(new_depth, 1i32))
@@ -1131,6 +1180,13 @@ fn alphabeta(
                         }
                     } else {
                         w.cap_history[hidx] = grav(w.cap_history[hidx], bonus)
+                    }
+                    let ph1 = w.ss_hidx[sp - 1u64]
+                    if moves_played == 1i32 && ph1 != NO_HIDX && w.prm[P_PRIOR_MALUS] != 0i32 {
+                        let blame = -std.num.min<i32>((w.prm[P_PRIOR_MALUS] * depth) / 8i32, 1600i32)
+                        w.history[ph1] = grav(w.history[ph1], blame)
+                        let pi = w.ss_cont[sp - 2u64] + w.ss_cont[sp - 1u64] / 768u64
+                        w.cont_history[pi] = grav(w.cont_history[pi], blame)
                     }
                     for c in 0..c_cnt {
                         w.cap_history[c_idx[c]] = grav(w.cap_history[c_idx[c]], -malus)

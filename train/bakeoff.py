@@ -93,11 +93,12 @@ def main():
     ap.add_argument("--lr", type=float, default=2e-3)
     ap.add_argument("--out", default="", help="folder for the trained networks")
     a = ap.parse_args()
-    dev = torch.device("cuda")
+    dev = torch.device("cuda" if torch.cuda.is_available() else "mps")
     ex = lambda pats: [f for p in pats for f in sorted(glob.glob(p)) if not f.endswith(".lab")]
+    calm = lambda x: x[(x[:, 34] & 1) == 1]      # leaves in the middle of an exchange belong to the search, not the network
     G = torch.from_numpy(np.concatenate([r for _, r in read(ex(a.games))])).to(dev)
-    L = torch.from_numpy(np.concatenate([r for _, r in read(ex(a.leaves))])).to(dev)
-    T = torch.from_numpy(np.concatenate([r for _, r in read(ex([a.truth]))])).to(dev)
+    L = torch.from_numpy(np.concatenate([calm(r) for _, r in read(ex(a.leaves))])).to(dev)
+    T = torch.from_numpy(np.concatenate([calm(r) for _, r in read(ex([a.truth]))])).to(dev)
     vg = G[-100000:]
     ng = len(G) - 100000
     dec = Features(dev)

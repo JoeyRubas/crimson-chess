@@ -1,85 +1,95 @@
 # name          default  min   max  step
-rfp_mul             78    30   160    8     # reverse futility: margin per depth
-rfp_imp             62     0   160   10     # ... margin given back when improving
-rfp_worse           18     0    80    6     # ... margin given back when the opponent just lost ground
-rfp_blend          340     0  1024   70     # share of the surplus kept in the returned bound
-raz_base           190    40   500   30
-raz_mul             70    10   200   12
-nmp_base          3900  2048  6144  250     # null move reduction, 1024ths of a ply
-nmp_dep            330   150   550   25
-nmp_div            190    80   400   18
-nmp_off            110   -60   300   20
-nmp_dm              14     0    40    3
-pc_margin          180    80   360   16
-pc_imp              42     0   120   10
-lmp_base          3300  1024  8192  400     # late move count, 1024ths
-lmp_mul            980   400  2048   80
-lmp_nimp           530   256  1024   45     # factor when not improving
-fut_base           105    20   300   16
+rfp_mul             98    30   160    8     # reverse futility: margin per depth
+rfp_imp             48     0   160   10     # ... margin given back when improving
+rfp_worse           13     0    80    6     # ... margin given back when the opponent just lost ground
+rfp_blend          570     0  1024   70     # share of the surplus kept in the returned bound
+raz_base           185    40   500   30
+raz_mul             69    10   200   12
+nmp_base          3512  2048  6144  250     # null move reduction, 1024ths of a ply
+nmp_dep            340   150   550   25
+nmp_div            180    80   400   18
+nmp_off            96   -60   300   20
+nmp_dm              12     0    40    3
+pc_margin          176    80   360   16
+pc_imp              39     0   120   10
+lmp_base          4218  1024  8192  400     # late move count, 1024ths
+lmp_mul            1184   400  2048   80
+lmp_nimp           603   256  1024   45     # factor when not improving
+fut_base           126    20   300   16
 fut_mul             95    40   200   10
-fut_hist            90     0   260   16     # history credit in futility margin
-hp_mul            3000   800  8000  350     # history pruning
+fut_hist            87     0   260   16     # history credit in futility margin
+hp_mul            3881   800  8000  350     # history pruning
 see_q               24     8    70    4
-see_c               92    30   200   10
-se_mul              92    30   200   10     # singular beta margin, 64ths of depth
-se_dbl              20     2    70    4
-se_tpl              85    30   200   11
-lmr_qa             900     0  2200  110
-lmr_qb             470   250   800   28
-lmr_ca             250  -500  1500  100
-lmr_cb             330   120   700   28
-lmr_pv             900     0  2500  120
-lmr_ttpv           750     0  2500  120
-lmr_cut           1450     0  3500  150
-lmr_nimp           600     0  2000  110
-lmr_chk            800     0  2500  120
-lmr_ttcap          850     0  2500  120
-lmr_hist          1150   200  3000  130     # reduction per 8192 of history
-lmr_corr           300     0  1500  110     # less reduction where the eval keeps being wrong
-dd_a                42     5   150    9
-dd_b                 3     0    12    1
-ds_a                 9     0    40    3
-hb_mul             230    60   500   22
-hb_off             120  -200   600   40
-hb_max            1900   600  4000  170
-hm_mul             260    60   600   26
-hm_off             100  -200   600   40
-hm_max            1500   500  4000  160
-hw_main           1700   400  4000  160
-hw_c1             1024   200  2500  110
-hw_c2              800   100  2500  100
-hw_c4              420     0  1500   80
-hw_pawn            700     0  2500  110
-ord_kill          9000     0 30000 1400
-ord_esc           7000     0 24000 1100     # bonus for leaving a square a cheaper piece attacks
-ord_ent           7000     0 24000 1100     # penalty for entering one
-prior_bonus        640     0  2000  100     # credit to the opponent's move after we fail low
-cor_rate            70    15   260   12
-cor_pawn          1024   200  2500  110
-cor_np             900   200  2500  110
-cor_min            600     0  2000  100
-cor_maj            450     0  2000  100
-cor_cont           800     0  2500  110
-qs_fut             165    40   400   20
-qs_see             -30  -200    60   16
-asp_base            13     5    40    3
-lmr_ccnt            0     0  2500  120     # reduce more when the replies to our moves keep failing high
-rfp_corr            0     0    96    6     # wider pruning margin where the evaluation has been wrong lately
-evd_mul              8     0    30    3     # credit or blame the previous quiet move by how the static eval moved
-evd_off             40     0   120    6     # being on move is worth something: do not blame every move for it
+see_c               72    30   200   10
+se_mul              80    30   200   10     # singular beta margin, 64ths of depth
+se_dbl              10     2    70    4
+se_tpl              99    30   200   11
+lmr_qa             790     0  2200  110
+lmr_qb             447   250   800   28
+lmr_ca             315  -500  1500  100
+lmr_cb             325   120   700   28
+lmr_pv             681     0  2500  120
+lmr_ttpv           421     0  2500  120
+lmr_cut           1155     0  3500  150
+lmr_nimp           912     0  2000  110
+lmr_chk            897     0  2500  120
+lmr_ttcap          1104     0  2500  120
+lmr_hist          1113   200  3000  130     # reduction per 8192 of history
+lmr_corr           179     0  1500  110     # less reduction where the eval keeps being wrong
+dd_a                34     5   150    9
+dd_b                 2     0    12    1
+ds_a                 0     0    40    3
+hb_mul             217    60   500   22
+hb_off             62  -200   600   40
+hb_max            1801   600  4000  170
+hm_mul             313    60   600   26
+hm_off             178  -200   600   40
+hm_max            1093   500  4000  160
+hw_main           1600   400  4000  160
+hw_c1             946   200  2500  110
+hw_c2              743   100  2500  100
+hw_c4              343     0  1500   80
+hw_pawn            621     0  2500  110
+ord_kill          8937     0 30000 1400
+ord_esc           7326     0 24000 1100     # bonus for leaving a square a cheaper piece attacks
+ord_ent           6315     0 24000 1100     # penalty for entering one
+prior_bonus        774     0  2000  100     # credit to the opponent's move after we fail low
+cor_rate            84    15   260   12
+cor_pawn          779   200  2500  110
+cor_np             770   200  2500  110
+cor_min            638     0  2000  100
+cor_maj            414     0  2000  100
+cor_cont           804     0  2500  110
+qs_fut             176    40   400   20
+qs_see             -14  -200    60   16
+asp_base            15     5    40    3
+lmr_ccnt            900     0  2500  120     # reduce more when the replies to our moves keep failing high
+rfp_corr            32     0    96    6     # wider pruning margin where the evaluation has been wrong lately
+ord_chk             0     0 24000 1100     # quiet move that gives check
+ord_thr             0     0 24000 1100     # quiet move that attacks something more valuable than itself
+lmr_thr             0     0  2500  120     # reduce such threats, and escapes from one, less
+prior_malus         0     0  2000  100     # the previous quiet move is refuted at once: blame it
+se_min              7     4    10    0     # depth from which the hash move is tested for being the only good one
+rfp_dep             9     6    16    0
+fut_dep             8     6    16    0
+qs_evas             1     1     4    0     # quiet check evasions tried in quiescence before giving up
+evd_mul              6     0    30    3     # credit or blame the previous quiet move by how the static eval moved
+evd_off             38     0   120    6     # being on move is worth something: do not blame every move for it
 # Structural switches (step 0 = never tuned): compared by `crimson duel`, then fixed.
-x_chkext             0     0     1    0     # extend every node in check by one ply
+x_chkext             1     0     1    0     # extend every node in check by one ply
 x_evlmp              0     0     1    0     # let late-move pruning drop check evasions
 x_pvprune            1     0     1    0     # allow move-loop pruning in PV nodes
 x_evd 0 0 1 0
 x_ttev               1     0     1    0     # reuse the hash table's static eval instead of asking the net again
 x_corr               1     0     1    0
 x_caplmr             1     0     1    0     # reduce winning captures outside tt_pv
-x_futsoft            1     0     1    0     # skipped moves raise the fail-soft score
+x_futsoft            0     0     1    0     # skipped moves raise the fail-soft score
 x_aldep              0     0     1    0     # once a move has raised alpha, search the rest one ply shallower
 x_tthist             0     0     1    0     # hash-table cutoffs also teach the continuation history
 x_fhb                0     0     1    0     # pull fail-high scores towards beta
-x_hind               0     0     1    0     # revisit the last reduction once this position's evaluation is known
-x_lowply             0     0     1    0     # separate move memory for the first four plies
+x_hind               1     0     1    0     # revisit the last reduction once this position's evaluation is known
+x_lowply             1     0     1    0     # separate move memory for the first four plies
 x_spc                0     0     1    0     # accept a slightly shallower hash entry that is far above beta
 x_qsb                0     0     1    0     # pull stand-pat cutoffs towards beta
+x_iir2               0     0     1    0     # also hold back when the hash move comes from a much shallower search
+x_nmpcut             0     0     1    0     # null move only where a cutoff is expected
