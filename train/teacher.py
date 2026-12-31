@@ -81,8 +81,7 @@ class Block(nn.Module):
     def forward(self, x):
         B, T, D = x.shape
         q, k, v = self.qkv(self.n1(x)).view(B, T, 3, self.h, D // self.h).permute(2, 0, 3, 1, 4)
-        a = (q @ k.transpose(-1, -2)) * (1.0 / math.sqrt(D // self.h)) + self.geo
-        x = x + self.o((a.softmax(-1) @ v).transpose(1, 2).reshape(B, T, D))
+        x = x + self.o(F.scaled_dot_product_attention(q, k, v, attn_mask=self.geo.unsqueeze(0)).transpose(1, 2).reshape(B, T, D))
         a, b = self.f1(self.n2(x)).chunk(2, -1)
         return x + self.f2(F.silu(a) * b)
 

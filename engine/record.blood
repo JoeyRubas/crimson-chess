@@ -14,7 +14,8 @@ namespace crimson
 //   [35]:     piece_count (u8)
 //   [36..44]: tension_lo (u64 LE, tactical bits 0..63)
 //   [44..48]: tension_hi (u32 LE, tactical bits 64..95)
-//   [48..50]: swing_cp (u16 LE, |search_score - static_eval| capped at 1000)
+//   [48..50]: swing_cp (u16 LE, |search_score - static_eval| capped at 1000). In positions sampled from inside a search:
+//             bits 0..11 = 2048 + distance of the evaluation from the window (0 inside it), bits 12..15 = depth left (0 = quiescence)
 //   [50..52]: ply (u16 LE)
 
 @derive(Copy)

@@ -213,9 +213,14 @@ fn tempo_at(mut w: SearchWorker, b: Board, ply: u64, att: AttackTables, net: Cri
 
 @inline(never)
 @overflow(wrap)
-fn sample_leaf(mut w: SearchWorker, b: Board, att: AttackTables, score: i32, ply: u64) {
+fn sample_leaf(mut w: SearchWorker, b: Board, att: AttackTables, score: i32, ev: i32, alpha: i32, beta: i32, depth: i32, ply: u64) {
     w.leaf_next = w.nodes + 1u64 + splitmix64(mut w.leaf_rng) % (w.leaf_gap * 2u64)
-    serialize_sample(pack_sample(b, att, score, score, MOVE_NONE, true, false, ply), 1u8, mut w.leaf_buf)
+    // How far the evaluation was from mattering, and which part of the search asked: training can then spend the network's
+    // capacity on positions where being wrong changes a decision.
+    let far = if ev >= beta { ev - beta } else if ev <= alpha { ev - alpha } else { 0i32 }
+    let s = pack_sample(b, att, score, score, MOVE_NONE, true, false, ply)
+    s.swing_cp = ((std.num.clamp<i32>(far, -2000i32, 2000i32) + 2048i32) | (std.num.clamp<i32>(depth, 0i32, 15i32) << 12i32)).to_u16()
+    serialize_sample(s, 1u8, mut w.leaf_buf)
 }
 
 // What the rules think of reducing this move, in 1024ths of a ply, on top of the base table.
@@ -695,8 +700,8 @@ fn qsearch(
             let gap = w.prm[P_TOP_GAP]
             raw_eval = eval_pos(mut w, b, ply, att, net, if gap > 0i32 { EV_FULL } else { EV_QUICK }, beta - corr, if gap > 1i32 { gap } else { 0i32 })
         }
-        if w.nodes >= w.leaf_next && !ttp.hit { sample_leaf(mut w, b, att, raw_eval, ply) }
         let ev = adjust_eval(raw_eval, corr, b.halfmove)
+        if w.nodes >= w.leaf_next && !ttp.hit { sample_leaf(mut w, b, att, raw_eval, ev, alpha_in, beta, 0i32, ply) }
         w.ss_eval[sp] = ev
         best_score = ev
         if ttp.hit && (ttp.bound & (if ttp.score > ev { TT_LOWER } else { TT_UPPER })) != 0u8 {
@@ -883,8 +888,8 @@ fn alphabeta(
     } else {
         corr = correction(w, b, sp)
         raw_eval = if ttp.hit && ttp.static_eval != SCORE_NONE { ttp.static_eval } else { eval_pos(mut w, b, ply, att, net, EV_MIDDLE, 0i32, 0i32) }
-        if w.nodes >= w.leaf_next && !ttp.hit { sample_leaf(mut w, b, att, raw_eval, ply) }
         ev = adjust_eval(raw_eval, corr, b.halfmove)
+        if w.nodes >= w.leaf_next && !ttp.hit { sample_leaf(mut w, b, att, raw_eval, ev, alpha, beta, depth, ply) }
         w.ss_eval[sp] = ev
         est = ev
         if ttp.hit {
