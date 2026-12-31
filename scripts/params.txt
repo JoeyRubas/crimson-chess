@@ -116,3 +116,4 @@ x_iir2               0     0     1    0     # also hold back when the hash move 
 x_nmpcut             0     0     1    0     # null move only where a cutoff is expected
 x_rfppv              1     0     1    0     # allow reverse futility on nodes that once were on the principal variation
 x_audit              0     0 65536    0     # look behind one pruning decision in this many and write down whether it was right
+x_trial              0     0 65536    0     # randomised trial: one late move in this many is searched to full depth whatever the rules say

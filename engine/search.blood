@@ -49,7 +49,7 @@ pub fn SearchLimits.nodes(n: u64) -> SearchLimits {
 // How much of the clock one move may use: (aim, ceiling). Units are whatever the clock counts: milliseconds in a real
 // game, nodes in the laboratory, where games under a clock stay repeatable and do not care how busy the machine is.
 @overflow(wrap)
-pub fn allot(prm: [i32; 116], avail: u64, inc: u64, movestogo: u64) -> (u64, u64) {
+pub fn allot(prm: [i32; 117], avail: u64, inc: u64, movestogo: u64) -> (u64, u64) {
     let base = (if movestogo > 0u64 { avail / (movestogo + 1u64) } else { (avail * 10u64) / prm[P_TM_DIV].to_u64() }) + (inc * prm[P_TM_INC].to_u64()) / 100u64
     let soft = std.num.min<u64>(base, avail / 3u64 + 1u64)
     let hard = std.num.min<u64>((base * prm[P_TM_HARD].to_u64()) / 100u64, (avail * 4u64) / 5u64 + 1u64)
@@ -85,7 +85,7 @@ pub struct SearchWorker {
     pub limits: SearchLimits,
     pub flags: InsightFlags,
     pub thread_id: u64,
-    pub prm: [i32; 116],
+    pub prm: [i32; 117],
 
     pub acc: AccStack,
 
@@ -329,6 +329,25 @@ fn ledger(mut w: SearchWorker, rule: u8, depth: i32, flags: u8, pieces: u64, gap
     w.audit_buf.push_u16_le(c16(depth2))
     w.audit_buf.push_u16_le(ply.to_u16())
     w.audit_buf.push_u32_le(std.num.min<u64>(cost, 4000000000u64).to_u32())
+}
+
+// What the hand-made rules think of reducing this move, in 1024ths of a ply, on top of the base table.
+@inline(always)
+@overflow(wrap)
+fn reduction(w: SearchWorker, base: i32, sp: u64, is_pv: bool, tt_pv: bool, cutnode: bool, improving: bool, gives_chk: bool, tt_noisy: bool, is_quiet: bool, in_chk: bool, hist: i32, corr: i32, heat: i32, gap: i32) -> i32 {
+    let r = base
+    if is_pv { r -= w.prm[P_LMR_PV] }
+    if tt_pv { r -= w.prm[P_LMR_TTPV] }
+    if cutnode { r += w.prm[P_LMR_CUT] }
+    if !improving { r += w.prm[P_LMR_NIMP] }
+    if gives_chk { r -= w.prm[P_LMR_CHK] }
+    if tt_noisy && is_quiet { r += w.prm[P_LMR_TTCAP] }
+    if w.cut_cnt[sp + 1u64] > 2i32 { r += w.prm[P_LMR_CCNT] }
+    r -= (hist * w.prm[P_LMR_HIST]) / 8192i32
+    r -= (heat * w.prm[P_HEAT_LMR]) / 16i32
+    if is_quiet && !in_chk { r += (std.num.clamp<i32>(gap, -50i32, 300i32) * w.prm[P_LMR_GAP]) / 100i32 }
+    r -= (std.num.min<i32>(if corr < 0i32 { -corr } else { corr }, 100i32) * w.prm[P_LMR_CORR]) / 32i32
+    r
 }
 
 @inline(always)
@@ -1139,6 +1158,8 @@ fn alphabeta(
     let best_move: u32 = MOVE_NONE
     let moves_played: i32 = 0i32
     let late: i32 = 0i32
+    let seen: i32 = 0i32           // moves offered so far, skipped ones included
+    let quiets_off = false         // during trials the rules only mark the remaining quiet moves, so that some still get a turn
     let q_hidx: [u64; 48] = [0u64; 48]
     let q_pcto: [u64; 48] = [0u64; 48]
     let q_cnt: u64 = 0u64
@@ -1158,6 +1179,7 @@ fn alphabeta(
         let hidx = if is_quiet { hist_index(us, thr.all, m) } else { cap_index(pc, m, victim) }
         let hist = if is_quiet { quiet_stat(w, hidx, pcto, ph, sp) } else { w.cap_history[hidx].to_i32() * 2i32 }
         moves_played += 1i32
+        seen += 1i32
 
         // Base reduction in 1024ths of a ply.
         let d_i = std.num.min<i32>(depth, 63i32).to_u64()
@@ -1170,7 +1192,13 @@ fn alphabeta(
         let bet_gap: i32 = 0i32
         let bet_d: i32 = 0i32
         let look = w.prm[P_X_AUDIT] > 0i32 && audit_now(mut w)
-        if look && !is_root && has_pieces && best_score > -SCORE_MATE_IN_MAX && !in_chk && alpha > -SCORE_MATE_IN_MAX && alpha < SCORE_MATE_IN_MAX {
+        let trial = w.prm[P_X_TRIAL] > 0i32 && !is_root && moves_played >= 2i32 && best_score > -SCORE_MATE_IN_MAX
+            && alpha > -SCORE_MATE_IN_MAX && alpha < SCORE_MATE_IN_MAX && splitmix64(mut w.leaf_rng) % w.prm[P_X_TRIAL].to_u64() == 0u64
+        if quiets_off && is_quiet && !trial {
+            moves_played -= 1i32
+            continue
+        }
+        if (look || trial) && !is_root && has_pieces && best_score > -SCORE_MATE_IN_MAX && !in_chk && alpha > -SCORE_MATE_IN_MAX && alpha < SCORE_MATE_IN_MAX {
             let lmr_d = std.num.max<i32>(depth - 1i32 - (r - (hist * w.prm[P_LMR_HIST]) / 8192i32) / 1024i32, 0i32)
             bet_d = lmr_d
             if is_quiet {
@@ -1186,19 +1214,19 @@ fn alphabeta(
                 bet_gap = alpha - ev
             }
         }
-        if bet == 0u8 && !is_root && has_pieces && best_score > -SCORE_MATE_IN_MAX && (!is_pv || w.prm[P_X_PVPRUNE] == 1i32) {
+        if bet == 0u8 && !trial && !is_root && has_pieces && best_score > -SCORE_MATE_IN_MAX && (!is_pv || w.prm[P_X_PVPRUNE] == 1i32) {
             let lmr_d = std.num.max<i32>(depth - 1i32 - (r - (hist * w.prm[P_LMR_HIST]) / 8192i32) / 1024i32, 0i32)
             if is_quiet {
                 let lim = by_heat(w.prm[P_LMP_BASE] + w.prm[P_LMP_MUL] * std.num.min<i32>(depth * depth, 1000i32), heat, w.prm[P_HEAT_LMP])
                 if !in_chk { lim = by_heat(lim, -std.num.clamp<i32>(alpha - ev, -100i32, 150i32), w.prm[P_LMP_GAP]) }
                 if moves_played * 1024i32 > (if improving { lim } else { (lim * w.prm[P_LMP_NIMP]) / 1024i32 }) {
-                    if !in_chk || w.prm[P_X_EVLMP] == 1i32 { pk.skip_quiets = true }
+                    if !in_chk || w.prm[P_X_EVLMP] == 1i32 { if w.prm[P_X_TRIAL] > 0i32 { quiets_off = true } else { pk.skip_quiets = true } }
                 }
                 if !in_chk && lmr_d <= w.prm[P_FUT_DEP] {
                     let fut = ev + by_heat(w.prm[P_FUT_BASE] + w.prm[P_FUT_MUL] * lmr_d, heat, w.prm[P_HEAT_FUT]) + (hist * w.prm[P_FUT_HIST]) / 16384i32
                     if fut <= alpha {
                         if fut > best_score && w.prm[P_X_FUTSOFT] == 1i32 { best_score = fut }
-                        pk.skip_quiets = true
+                        if w.prm[P_X_TRIAL] > 0i32 { quiets_off = true } else { pk.skip_quiets = true }
                         continue
                     }
                 }
@@ -1251,23 +1279,47 @@ fn alphabeta(
         let score: i32 = 0i32
 
         // ---- Late move reductions ----
-        if depth >= 2i32 && moves_played > (if is_root { 2i32 } else { 1i32 }) && (is_quiet || pk.stage == ST_LOSING || (!tt_pv && w.prm[P_X_CAPLMR] == 1i32)) {
-            if is_pv { r -= w.prm[P_LMR_PV] }
-            if tt_pv { r -= w.prm[P_LMR_TTPV] }
-            if cutnode { r += w.prm[P_LMR_CUT] }
-            if !improving { r += w.prm[P_LMR_NIMP] }
-            if gives_chk { r -= w.prm[P_LMR_CHK] }
-            if tt_noisy && is_quiet { r += w.prm[P_LMR_TTCAP] }
-            if w.cut_cnt[sp + 1u64] > 2i32 { r += w.prm[P_LMR_CCNT] }
+        if trial {
+            let n0 = w.nodes
+            score = -alphabeta(mut w, mut b, new_depth, -alpha - 1i32, -alpha, ply + 1u64, !cutnode, gives_chk, att, z, tt, net, stop_flag)
+            if !w.stopped {
+                let k1 = w.killers[ply * 2u64] == m || w.killers[ply * 2u64 + 1u64] == m
+                let pm = w.ss_move[sp - 1u64]
+                let fl = node_flags.to_u32() | (if is_quiet { 32u32 } else { 0u32 }) | (if gives_chk { 64u32 } else { 0u32 }) | (if tt_noisy { 128u32 } else { 0u32 })
+                    | (if in_chk { 256u32 } else { 0u32 }) | (if is_pv { 512u32 } else { 0u32 }) | (if k1 { 1024u32 } else { 0u32 }) | (if pk.stage == ST_LOSING { 2048u32 } else { 0u32 })
+                    | (if pm != MOVE_NONE && move_is_capture(pm) { 4096u32 } else { 0u32 }) | (if tt_move != MOVE_NONE { 8192u32 } else { 0u32 })
+                    | (if pm == MOVE_NONE { 16384u32 } else { 0u32 }) | (if (pcto / 64u64) % 6u64 == 0u64 { 32768u32 } else { 0u32 })
+                let rr = reduction(w, r, sp, is_pv, tt_pv, cutnode, improving, gives_chk, tt_noisy, is_quiet, in_chk, hist, corr, heat, alpha - ev)
+                let e2 = if in_chk || w.ss_eval[sp - 2u64] == SCORE_NONE { 0i32 } else { ev - w.ss_eval[sp - 2u64] }
+                let e1 = if in_chk || w.ss_eval[sp - 1u64] == SCORE_NONE { 0i32 } else { ev + w.ss_eval[sp - 1u64] }
+                w.audit_buf.push_byte(new_depth.to_u8())
+                w.audit_buf.push_byte(seen.to_u8())
+                w.audit_buf.push_byte(if bet == 0u8 && quiets_off && is_quiet { 10u8 } else { bet })
+                w.audit_buf.push_byte(b.occ[2].popcount().to_u8())
+                w.audit_buf.push_u32_le(fl)
+                w.audit_buf.push_u16_le(c16(if in_chk { 0i32 } else { alpha - ev }))
+                w.audit_buf.push_u16_le(c16(heat + w.prm[P_HEAT_MID]))
+                w.audit_buf.push_u16_le(c16(corr))
+                w.audit_buf.push_u16_le(c16(hist))
+                w.audit_buf.push_u16_le(c16(score - alpha))
+                w.audit_buf.push_u16_le(c16(rr))
+                w.audit_buf.push_u16_le(c16(e2))
+                w.audit_buf.push_u16_le(c16(e1))
+                w.audit_buf.push_u16_le(c16(alpha - best_score))
+                w.audit_buf.push_u16_le(c16(if ttp.hit && ttp.bound != TT_NONE { ttp.score - alpha } else { 32000i32 }))
+                w.audit_buf.push_byte((if ttp.hit { ttp.depth } else { 0i32 }).to_u8())
+                w.audit_buf.push_byte(ttp.bound | (std.num.min<i32>(w.cut_cnt[sp + 1u64], 15i32).to_u8() << 4u8))
+                w.audit_buf.push_u16_le(ply.to_u16())
+                w.audit_buf.push_u32_le(std.num.min<u64>(w.nodes - n0, 4000000000u64).to_u32())
+                w.audit_buf.push_u32_le((pcto * 64u64 + move_from(m)).to_u32())
+            }
+        } else if depth >= 2i32 && moves_played > (if is_root { 2i32 } else { 1i32 }) && (is_quiet || pk.stage == ST_LOSING || (!tt_pv && w.prm[P_X_CAPLMR] == 1i32)) {
+            r = reduction(w, r, sp, is_pv, tt_pv, cutnode, improving, gives_chk, tt_noisy, is_quiet, in_chk, hist, corr, heat, alpha - ev)
             if is_quiet && w.prm[P_LMR_THR] != 0i32 {
                 let pt = piece_type(pc)
                 let danger = if pt == PT_KNIGHT || pt == PT_BISHOP { thr.pawn } else if pt == PT_ROOK { thr.minor } else if pt == PT_QUEEN { thr.rook } else { 0u64 }
                 if ((tgt.hit[pt] >> move_to(m)) & 1u64) != 0u64 || ((danger >> move_from(m)) & 1u64) != 0u64 { r -= w.prm[P_LMR_THR] }
             }
-            r -= (hist * w.prm[P_LMR_HIST]) / 8192i32
-            r -= (heat * w.prm[P_HEAT_LMR]) / 16i32
-            if is_quiet && !in_chk { r += (std.num.clamp<i32>(alpha - ev, -50i32, 300i32) * w.prm[P_LMR_GAP]) / 100i32 }
-            r -= (std.num.min<i32>(if corr < 0i32 { -corr } else { corr }, 100i32) * w.prm[P_LMR_CORR]) / 32i32
             let red_d = std.num.clamp<i32>(new_depth - r / 1024i32, 1i32, std.num.max<i32>(new_depth, 1i32))
             w.ss_red[sp] = new_depth - red_d
             score = -alphabeta(mut w, mut b, red_d, -alpha - 1i32, -alpha, ply + 1u64, true, gives_chk, att, z, tt, net, stop_flag)
@@ -1300,7 +1352,7 @@ fn alphabeta(
 
         b.undo_move(m, undo)
         if w.stopped { return 0i32 }
-        if bet != 0u8 {
+        if bet != 0u8 && !trial {
             ledger(mut w, bet, depth, node_flags | (if gives_chk { 64u8 } else { 0u8 }) | (if tt_noisy { 128u8 } else { 0u8 }), b.occ[2].popcount(), bet_gap, heat + w.prm[P_HEAT_MID], corr, hist, score - alpha, moves_played, bet_d, ply, w.nodes - nodes_before)
         }
 
@@ -1475,7 +1527,7 @@ pub fn search_position(
     }
     for i in 0..16384u64 { w.low_hist[i] = 0i16 }
     w.hot = w.prm[P_HEAT_RFP] != 0i32 || w.prm[P_HEAT_FUT] != 0i32 || w.prm[P_HEAT_RAZ] != 0i32 || w.prm[P_HEAT_LMP] != 0i32
-        || w.prm[P_HEAT_LMR] != 0i32 || w.prm[P_HEAT_NMP] < 2000i32 || w.prm[P_HEAT_HIND] != 0i32 || w.prm[P_X_AUDIT] != 0i32 || w.prm[P_NMP_PASS] != 0i32
+        || w.prm[P_HEAT_LMR] != 0i32 || w.prm[P_HEAT_NMP] < 2000i32 || w.prm[P_HEAT_HIND] != 0i32 || w.prm[P_X_AUDIT] != 0i32 || w.prm[P_X_TRIAL] != 0i32 || w.prm[P_NMP_PASS] != 0i32
     w.audit_ply = std.u64.MAX
 
     if net.loaded {
