@@ -4,6 +4,9 @@ Crimson student: trains the small in-engine network on two kinds of positions at
   games  - positions from self-play games. Target: the search score blended with how the game ended.
   leaves - positions sampled from inside the search trees, which is where the network is actually consulted. They have no
            game result, so the target is the score of a real search, and the teacher network's opinion when there is one.
+           Only calm leaves count: a third of them sit in the middle of an exchange, and learning those made the network
+           34 centipawns too optimistic in calm positions and cost 24 +/- 8 Elo. Captures are the search's job.
+  raw    - leaves nobody searched: the teacher supplies the score, and says whether the position is calm.
 Records are decoded on the GPU, so the loader costs no CPU time.
 """
 import argparse, glob, math, os, time
@@ -101,16 +104,19 @@ def read(files):
 
 
 def labels(parts):
-    """Teacher outputs next to each record file, if every file has them: [score logit, td logit, expected result]."""
+    """Teacher outputs next to each record file, if every file has them: [score logit, td logit, expected result, P(quiet best move)]."""
     if not all(os.path.exists(f + ".lab") for f, _ in parts):
         return None
-    return torch.from_numpy(np.concatenate([np.fromfile(f + ".lab", dtype=np.float16).reshape(-1, 3) for f, _ in parts]))
+    return torch.from_numpy(np.concatenate([np.fromfile(f + ".lab", dtype=np.float16).reshape(-1, 4) for f, _ in parts]))
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--games", nargs="*", default=[])
     ap.add_argument("--leaves", nargs="*", default=[])
+    ap.add_argument("--raw", nargs="*", default=[], help="unsearched leaves, labelled by the teacher only")
+    ap.add_argument("--raw-frac", type=float, default=0.3)
+    ap.add_argument("--noisy-w", type=float, default=0.25, help="weight of game positions whose best move is a capture")
     ap.add_argument("--truth", default="", help="leaf records with deep-search scores, for validation only")
     ap.add_argument("--out", required=True)
     ap.add_argument("--samples", type=float, default=100, help="millions of training samples to draw")
@@ -129,12 +135,16 @@ def main():
     dec = Features(dev)
     ex = lambda pats: [f for p in pats for f in sorted(glob.glob(p)) if not f.endswith(".lab")]
     src = []
-    for kind, pats in (("games", a.games), ("leaves", a.leaves)):
+    for kind, pats in (("games", a.games), ("leaves", a.leaves), ("raw", a.raw)):
         parts = read(ex(pats))
         if parts:
-            raw = torch.from_numpy(np.concatenate([r for _, r in parts])).to(dev)
-            lab = labels(parts) if a.teach > 0 else None
-            src.append((kind, raw, None if lab is None else lab.to(dev)))
+            raw = np.concatenate([r for _, r in parts])
+            lab = labels(parts) if a.teach > 0 or kind == "raw" else None
+            if kind != "games":
+                calm = (raw[:, 34] & 1) == 1 if kind == "leaves" else lab[:, 3].numpy() > 0.5
+                raw, lab = raw[calm], None if lab is None else lab[torch.from_numpy(calm)]
+                print(f"  {kind}: kept {calm.mean()*100:.0f}% calm positions", flush=True)
+            src.append((kind, torch.from_numpy(raw).to(dev), None if lab is None else lab.to(dev)))
     # E[result | score] from the games, so leaf positions without a result can be put on the same scale.
     k2 = 200.0
     vg = None
@@ -164,9 +174,12 @@ def main():
     steps = int(a.samples * 1e6 / a.bs)
     ema = None
     kinds = [k for k, _, _ in src]
-    share = {"games": 1.0 - a.leaf_frac if "leaves" in kinds else 1.0, "leaves": a.leaf_frac if "games" in kinds else 1.0}
+    share = {"leaves": a.leaf_frac if "leaves" in kinds else 0.0, "raw": a.raw_frac if "raw" in kinds else 0.0}
+    share["games"] = 1.0 - share["leaves"] - share["raw"]
 
     def target(kind, cp, z, lab):
+        if kind == "raw":
+            return a.lam * torch.sigmoid(lab[:, 0].float()) + (1 - a.lam) * lab[:, 2].float()
         s = torch.sigmoid(cp / K)
         if kind == "leaves":
             z = torch.sigmoid(cp / k2)
@@ -187,12 +200,15 @@ def main():
             if kind == "g":
                 t = 0.55 * torch.sigmoid(cp / K) + 0.45 * z
                 ww = 0.25 + 0.75 * q
-                out.append("games %.5f/%.5f" % tuple((((torch.sigmoid(x * scale) - t) ** 2) * ww).mean().item() for x in (mn, w)))
+                k = q > 0.5
+                out.append("games %.5f/%.5f" % tuple((((torch.sigmoid(x * scale) - t) ** 2) * ww).mean().item() for x in (mn, w))
+                           + " calm-bias %+.0f" % (mn * 400 - cp)[k].median().item())
             else:
+                k = q > 0.5
+                w, mn, cp = w[k], mn[k], cp[k]
                 t = torch.sigmoid(cp / K)
-                best = lambda x: min((((torch.sigmoid(x * scale * c) - t) ** 2).mean().item(), c) for c in (0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.7, 2.0))
-                bm, bw = best(mn), best(w)
-                out.append("leaf-truth %.5f/%.5f (scale %.1f)" % (bm[0], bw[0], bm[1]))
+                e = lambda x: ((torch.sigmoid(x * scale) - t) ** 2).mean().item()
+                out.append("calm leaves %.5f/%.5f bias %+.0f/%+.0f" % (e(mn), e(w), (mn * 400 - cp).median().item(), (w * 400 - cp).median().item()))
         return " | ".join(out)
 
     print(f"{steps} steps of {a.bs}; " + ", ".join(f"{k}: {len(r):,}{' +teacher' if l is not None else ''}" for k, r, l in src), flush=True)
@@ -213,7 +229,7 @@ def main():
             us, them, ten, bkt, cp, z, q = dec(raw[j])
             fs.append((us, them, ten, bkt))
             ts.append(target(kind, cp, z, None if lab is None else lab[j]))
-            ws.append(0.25 + 0.75 * q if kind == "games" else torch.ones_like(q))
+            ws.append(a.noisy_w + (1 - a.noisy_w) * q if kind == "games" else torch.ones_like(q))
         f = [torch.cat(x) for x in zip(*fs)]
         t, w = torch.cat(ts), torch.cat(ws)
         wide, main_v = forward(m, *f)

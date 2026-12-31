@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Run the teacher over record files and store its opinion next to each file (FILE.lab, float16 x 3:
-score logit, TD(lambda) logit, expected game result)."""
+"""Run the teacher over record files and store its opinion next to each file (FILE.lab, float16 x 4:
+score logit, TD(lambda) logit, expected game result, probability that the best move is quiet)."""
 import sys, time
 import numpy as np
 import torch
@@ -11,7 +11,7 @@ torch.set_float32_matmul_precision("high")
 c = ck["cfg"]
 m = Teacher(c["d"], c["h"], c["layers"], c["ff"]).cuda().eval()
 m.load_state_dict(ck["ema"])
-net, dec, BS = torch.compile(lambda t, x: m(t, x, False)[0]), Decoder(torch.device("cuda")), 16384
+net, dec, BS = torch.compile(lambda t, x: m(t, x, True)), Decoder(torch.device("cuda")), 8192
 half = torch.tensor([0.0, 0.5, 1.0], device="cuda")
 with torch.no_grad():
     for f in sys.argv[2:]:
@@ -25,8 +25,10 @@ with torch.no_grad():
                 r = torch.cat([r, r[:1].expand(BS - k, -1)])
             tok, ten, *_ = dec(r)
             with torch.autocast("cuda", torch.bfloat16):
-                v = net(tok, ten)
+                v, p = net(tok, ten)
             s, td, w, _ = split(v.float())
-            out.append(torch.stack([s, td, (w.softmax(-1) * half).sum(-1)], 1)[:k].half().cpu())
+            to = p.float().softmax(-1).view(BS, 64, 64).sum(1)             # probability of each destination square
+            quiet = (to * (tok == 0)).sum(1)
+            out.append(torch.stack([s, td, (w.softmax(-1) * half).sum(-1), quiet], 1)[:k].half().cpu())
         torch.cat(out).numpy().tofile(f + ".lab")
         print(f"{f}: {n:,} in {time.time()-t0:.0f}s = {n/(time.time()-t0)/1000:.0f}k/s", flush=True)

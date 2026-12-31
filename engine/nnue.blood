@@ -73,6 +73,7 @@ pub struct CrimsonNet {
     pub pol_u_b: Vec<i32>,       // v8/v9: 256
     pub pol_v_w: Vec<i32>,       // v8/v9: 16 * 256 (4 ranks * 64 to squares)
     pub pol_v_b: Vec<i32>,       // v8/v9: 256
+    pub deep: DeepHead,          // CRMN0010 only
 }
 
 pub fn CrimsonNet.empty() -> CrimsonNet {
@@ -104,6 +105,7 @@ pub fn CrimsonNet.empty() -> CrimsonNet {
         pol_u_b: Vec.new<i32>(),
         pol_v_w: Vec.new<i32>(),
         pol_v_b: Vec.new<i32>(),
+        deep: DeepHead.empty(),
     }
 }
 
@@ -128,6 +130,9 @@ pub fn CrimsonNet.load(path: str) -> CrimsonNet needs { std.sys.Fs } {
     let d: [u8] = raw.view_of()
     if d.len() < 32u64 {
         return CrimsonNet.empty()
+    }
+    if d[0] == 67u8 && d[1] == 82u8 && d[2] == 77u8 && d[3] == 78u8 && d[6] == 49u8 && d[7] == 48u8 {
+        return load_v10(d)
     }
     // Accept magic "CRMN0002", "CRMN0004", "CRMN0005", "CRMN0006", "CRMN0007", "CRMN0008", or "CRMN0009" (Tri-Gate + Dual-Persp L2 + R4 Policy!)
     if d[0] != 67u8 || d[1] != 82u8 || d[2] != 77u8 || d[3] != 78u8
@@ -335,7 +340,38 @@ pub fn CrimsonNet.load(path: str) -> CrimsonNet needs { std.sys.Fs } {
         pol_u_b,
         pol_v_w,
         pol_v_b,
+        deep: DeepHead.empty(),
     }
+}
+
+// CRMN0010: header (magic, version, king buckets, transformer width, activation kind, activations, 0), transformer, deep head.
+@overflow(wrap)
+fn load_v10(d: [u8]) -> CrimsonNet {
+    let net = CrimsonNet.empty()
+    let bk = read_i32_le(d, 12u64).to_u64()
+    let fo = read_i32_le(d, 16u64).to_u64()
+    let kind = read_i32_le(d, 20u64).to_u64()
+    let na = read_i32_le(d, 24u64).to_u64()
+    let n = bk * 768u64 * fo
+    if fo != 512u64 || bk != 16u64 || d.len() < 32u64 + (n + fo) * 2u64 { return net }
+    let pos: u64 = 32u64
+    let w = Vec.with_capacity<i16>(n)
+    for _ in 0..n { w.push(read_i16_le(d, pos)); pos += 2u64 }
+    let b = Vec.with_capacity<i16>(fo)
+    for _ in 0..fo { b.push(read_i16_le(d, pos)); pos += 2u64 }
+    match DeepHead.read(d, pos, kind, na) {
+        .None => return net,
+        .Some(h) => {
+            net.deep = h
+            net.ft_w = w
+            net.ft_b = b
+            net.version = 10u32
+            net.ft_buckets = bk
+            net.ft_out = fo
+            net.loaded = true
+        }
+    }
+    net
 }
 
 @inline(always)
@@ -1372,6 +1408,13 @@ pub fn nnue_evaluate(
 
     let piece_cnt = b.occ[2].popcount()
     let out_bucket = if piece_cnt <= 2u64 { 0u64 } else { std.num.min<u64>((piece_cnt - 2u64) / 4u64, 7u64) }
+    if net.version == 10u32 {
+        let tm = extract_tension_masks(b, att)
+        return EvalOutput {
+            score: std.num.clamp<i32>(deep_evaluate(net.deep, stm, ntm, out_bucket, tm.0, tm.1), -SCORE_MATE_IN_MAX + 200i32, SCORE_MATE_IN_MAX - 200i32),
+            volatility: 60i32,
+        }
+    }
     let half = net.ft_out >> 1u64
     let l1_wide = if net.version == 9u32 { half * 4u64 } else if net.version == 7u32 { 768u64 } else { half * 3u64 }
 
@@ -1723,6 +1766,7 @@ test "incremental accumulator matches full refresh bit-for-bit" {
         pol_u_b: Vec.new<i32>(),
         pol_v_w: Vec.new<i32>(),
         pol_v_b: Vec.new<i32>(),
+        deep: DeepHead.empty(),
     }
 
     let b = Board.from_fen("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1", z)

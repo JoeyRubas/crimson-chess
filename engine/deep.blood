@@ -1,0 +1,231 @@
+namespace crimson
+
+// CRMN0010: one network for every node. The transformer's activations feed 16 neurons (plus one straight linear readout),
+// the tactical tension bits join them there, then 32 neurons, then the score. Weights are chosen by how many pieces are left.
+// Activations are 7-bit, the first layer is 8-bit integer, and the small layers after it run in f32.
+
+pub const DN_L1: u64 = 16u64
+pub const DN_L2: u64 = 32u64
+
+pub struct DeepHead {
+    pub kind: u64,        // 0: own^2, their^2, own*their   1: a*b per side   2: a*b per side and own*their
+    pub n_act: u64,       // 768, 512, 768
+    pub w1: Vec<i8>,      // per bucket: [blocks][8 rows][32], [blocks][8 rows][32], [blocks][32] (the linear readout)
+    pub b1: Vec<f32>,     // 8 * 17
+    pub t1: Vec<f32>,     // 96 * 16
+    pub tv: Vec<f32>,     // 8 * 96
+    pub w2: Vec<f32>,     // 8 * 32 inputs * 32 outputs
+    pub b2: Vec<f32>,     // 8 * 32
+    pub w3: Vec<f32>,     // 8 * 32
+}
+
+pub fn DeepHead.empty() -> DeepHead {
+    DeepHead { kind: 0u64, n_act: 0u64, w1: Vec.new<i8>(), b1: Vec.new<f32>(), t1: Vec.new<f32>(), tv: Vec.new<f32>(), w2: Vec.new<f32>(), b2: Vec.new<f32>(), w3: Vec.new<f32>() }
+}
+
+@overflow(wrap)
+fn read_f32s(d: [u8], mut pos: u64, n: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(n)
+    for _ in 0..n {
+        out.push(std.f32.from_bits(read_i32_le(d, pos).to_u32()))
+        pos += 4u64
+    }
+    out
+}
+
+// Reads everything after the transformer. Returns None if the file is short.
+@overflow(wrap)
+pub fn DeepHead.read(d: [u8], start: u64, kind: u64, n_act: u64) -> Option<DeepHead> {
+    let need = start + 8u64 * 17u64 * n_act + 4u64 * (8u64 * 17u64 + 96u64 * 16u64 + 8u64 * 96u64 + 8u64 * 1024u64 + 8u64 * 32u64 + 8u64 * 32u64)
+    if d.len() < need { return .None }
+    let blocks = n_act / 32u64
+    let w1 = Vec.filled<i8>(8u64 * 17u64 * n_act, 0i8)
+    for b in 0..8u64 {
+        for r in 0..17u64 {
+            for i in 0..n_act {
+                // The activation bytes are written interleaved (0,16,1,17,...), so the weights are stored in that order too.
+                let v = d[start + (b * 17u64 + r) * n_act + i].to_i8()
+                let blk = i / 32u64
+                let k = i % 32u64
+                let lane = if k < 16u64 { k * 2u64 } else { (k - 16u64) * 2u64 + 1u64 }
+                let base = b * 17u64 * n_act
+                let at = if r < 16u64 {
+                    base + (r / 8u64) * 8u64 * n_act + blk * 256u64 + (r % 8u64) * 32u64 + lane
+                } else {
+                    base + 16u64 * n_act + blk * 32u64 + lane
+                }
+                w1[at] = v
+            }
+        }
+    }
+    let _ = blocks
+    let pos = start + 8u64 * 17u64 * n_act
+    let b1 = read_f32s(d, mut pos, 136u64)
+    let t1 = read_f32s(d, mut pos, 1536u64)
+    let tv = read_f32s(d, mut pos, 768u64)
+    let w2 = read_f32s(d, mut pos, 8192u64)
+    let b2 = read_f32s(d, mut pos, 256u64)
+    let w3 = read_f32s(d, mut pos, 256u64)
+    .Some(DeepHead { kind, n_act, w1, b1, t1, tv, w2, b2, w3 })
+}
+
+@inline(always)
+fn clip255(v: simd<i16, 16>) -> simd<i16, 16> {
+    std.simd.i16x16.min(std.simd.i16x16.max(v, std.simd.i16x16.splat(0i16)), std.simd.i16x16.splat(255i16))
+}
+
+// round(p * q / 512): two 8-bit activations to one 7-bit activation
+@inline(always)
+@overflow(wrap)
+fn gate(p: simd<i16, 16>, q: simd<i16, 16>) -> simd<i16, 16> {
+    (p * (q >> std.simd.i16x16.splat(1i16)) + std.simd.i16x16.splat(128i16)) >> std.simd.i16x16.splat(8i16)
+}
+
+@inline(always)
+@overflow(wrap)
+fn put_act(mut act: [u8; 768], at: u64, x: simd<i16, 16>, y: simd<i16, 16>) {
+    std.simd.i16x16.store(x | (y << std.simd.i16x16.splat(8i16)), mut act, at)
+}
+
+@inline(always)
+@overflow(wrap)
+fn rows8(act: [u8; 768], w: [i8], blocks: u64, mut out: [i32; 17], o: u64) {
+    let z = std.simd.i32x8.splat(0i32)
+    let a0 = z
+    let a1 = z
+    let a2 = z
+    let a3 = z
+    let a4 = z
+    let a5 = z
+    let a6 = z
+    let a7 = z
+    let k: u64 = 0u64
+    while k < blocks {
+        let x = std.simd.i8x32.load(act, (k & 31u64) * 32u64)
+        let ww = w[(k * 256u64)..(k * 256u64 + 256u64)]
+        a0 = std.simd.i8x32.sdot(a0, x, std.simd.i8x32.load_slice(ww, 0u64))
+        a1 = std.simd.i8x32.sdot(a1, x, std.simd.i8x32.load_slice(ww, 32u64))
+        a2 = std.simd.i8x32.sdot(a2, x, std.simd.i8x32.load_slice(ww, 64u64))
+        a3 = std.simd.i8x32.sdot(a3, x, std.simd.i8x32.load_slice(ww, 96u64))
+        a4 = std.simd.i8x32.sdot(a4, x, std.simd.i8x32.load_slice(ww, 128u64))
+        a5 = std.simd.i8x32.sdot(a5, x, std.simd.i8x32.load_slice(ww, 160u64))
+        a6 = std.simd.i8x32.sdot(a6, x, std.simd.i8x32.load_slice(ww, 192u64))
+        a7 = std.simd.i8x32.sdot(a7, x, std.simd.i8x32.load_slice(ww, 224u64))
+        k += 1u64
+    }
+    out[o] = std.simd.i32x8.reduce_add(a0)
+    out[o + 1u64] = std.simd.i32x8.reduce_add(a1)
+    out[o + 2u64] = std.simd.i32x8.reduce_add(a2)
+    out[o + 3u64] = std.simd.i32x8.reduce_add(a3)
+    out[o + 4u64] = std.simd.i32x8.reduce_add(a4)
+    out[o + 5u64] = std.simd.i32x8.reduce_add(a5)
+    out[o + 6u64] = std.simd.i32x8.reduce_add(a6)
+    out[o + 7u64] = std.simd.i32x8.reduce_add(a7)
+}
+
+// Returns the score in centipawns for the side to move.
+@overflow(wrap)
+pub fn deep_evaluate(h: DeepHead, stm_in: [i16], ntm_in: [i16], bucket: u64, m0_in: u64, m1_in: u64) -> i32 {
+    let stm = stm_in[0u64..512u64]
+    let ntm = ntm_in[0u64..512u64]
+    let act: [u8; 768] = [0u8; 768]
+    let i: u64 = 0u64
+    while i < 256u64 {
+        let s0 = clip255(ld(stm, i))
+        let s1 = clip255(ld(stm, i + 16u64))
+        let n0 = clip255(ld(ntm, i))
+        let n1 = clip255(ld(ntm, i + 16u64))
+        let t0 = clip255(ld(stm, i + 256u64))
+        let t1 = clip255(ld(stm, i + 272u64))
+        let u0 = clip255(ld(ntm, i + 256u64))
+        let u1 = clip255(ld(ntm, i + 272u64))
+        if h.kind == 0u64 {
+            put_act(mut act, i, gate(s0, s0), gate(s1, s1))
+            put_act(mut act, 256u64 + i, gate(n0, n0), gate(n1, n1))
+        } else {
+            put_act(mut act, i, gate(s0, t0), gate(s1, t1))
+            put_act(mut act, 256u64 + i, gate(n0, u0), gate(n1, u1))
+        }
+        if h.kind != 1u64 {
+            put_act(mut act, 512u64 + i, gate(t0, u0), gate(t1, u1))
+        }
+        i += 32u64
+    }
+
+    let na = h.n_act
+    let blocks = na / 32u64
+    let base = bucket * 17u64 * na
+    let w = h.w1.view_of()
+    let pre: [i32; 17] = [0i32; 17]
+    rows8(act, w[base..(base + 8u64 * na)], blocks, mut pre, 0u64)
+    rows8(act, w[(base + 8u64 * na)..(base + 16u64 * na)], blocks, mut pre, 8u64)
+    let wl = w[(base + 16u64 * na)..(base + 17u64 * na)]
+    let l0 = std.simd.i32x8.splat(0i32)
+    let l1 = std.simd.i32x8.splat(0i32)
+    let k: u64 = 0u64
+    while k + 1u64 < blocks {
+        l0 = std.simd.i8x32.sdot(l0, std.simd.i8x32.load(act, (k & 31u64) * 32u64), std.simd.i8x32.load_slice(wl, k * 32u64))
+        l1 = std.simd.i8x32.sdot(l1, std.simd.i8x32.load(act, ((k + 1u64) & 31u64) * 32u64), std.simd.i8x32.load_slice(wl, k * 32u64 + 32u64))
+        k += 2u64
+    }
+    let lin = std.simd.i32x8.reduce_add(std.simd.i32x8.wrapping_add(l0, l1))
+
+    // Tension bits: a direct score and a push on each of the 16 neurons.
+    let tv = h.tv.view_of()[(bucket * 96u64)..(bucket * 96u64 + 96u64)]
+    let tr = h.t1.view_of()[0u64..1536u64]
+    let b1 = h.b1.view_of()[(bucket * 17u64)..(bucket * 17u64 + 17u64)]
+    let p0 = std.simd.f32x8.load_slice(b1, 0u64)
+    let p1 = std.simd.f32x8.load_slice(b1, 8u64)
+    let out: f32 = b1[16] + lin.to_f32() * (1.0f32 / 8128.0f32)
+    let m0 = m0_in
+    while m0 != 0u64 {
+        let bit = pop_lsb(mut m0) & 63u64
+        out += tv[bit]
+        p0 = p0 + std.simd.f32x8.load_slice(tr, bit * 16u64)
+        p1 = p1 + std.simd.f32x8.load_slice(tr, bit * 16u64 + 8u64)
+    }
+    let m1 = m1_in
+    while m1 != 0u64 {
+        let bit = 48u64 + (pop_lsb(mut m1) % 48u64)
+        out += tv[bit]
+        p0 = p0 + std.simd.f32x8.load_slice(tr, bit * 16u64)
+        p1 = p1 + std.simd.f32x8.load_slice(tr, bit * 16u64 + 8u64)
+    }
+    let sc = std.simd.f32x8.splat(1.0f32 / 8128.0f32)
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let one = std.simd.f32x8.splat(1.0f32)
+    p0 = std.simd.f32x8.min(std.simd.f32x8.max(std.simd.f32x8.fma(std.simd.i32x8.to_f32(std.simd.i32x8.load_slice(pre, 0u64)), sc, p0), zero), one)
+    p1 = std.simd.f32x8.min(std.simd.f32x8.max(std.simd.f32x8.fma(std.simd.i32x8.to_f32(std.simd.i32x8.load_slice(pre, 8u64)), sc, p1), zero), one)
+    let z: [f32; 32] = [0.0f32; 32]
+    std.simd.f32x8.store_slice(p0, mut z, 0u64)
+    std.simd.f32x8.store_slice(p1, mut z, 8u64)
+    std.simd.f32x8.store_slice(p0 * p0, mut z, 16u64)
+    std.simd.f32x8.store_slice(p1 * p1, mut z, 24u64)
+
+    let w2 = h.w2.view_of()[(bucket * 1024u64)..(bucket * 1024u64 + 1024u64)]
+    let b2 = h.b2.view_of()[(bucket * 32u64)..(bucket * 32u64 + 32u64)]
+    let w3 = h.w3.view_of()[(bucket * 32u64)..(bucket * 32u64 + 32u64)]
+    let q0 = std.simd.f32x8.load_slice(b2, 0u64)
+    let q1 = std.simd.f32x8.load_slice(b2, 8u64)
+    let q2 = std.simd.f32x8.load_slice(b2, 16u64)
+    let q3 = std.simd.f32x8.load_slice(b2, 24u64)
+    let j: u64 = 0u64
+    while j < 32u64 {
+        let zv = z[j]
+        if zv != 0.0f32 {
+            let v = std.simd.f32x8.splat(zv)
+            let row = w2[(j * 32u64)..(j * 32u64 + 32u64)]
+            q0 = std.simd.f32x8.fma(v, std.simd.f32x8.load_slice(row, 0u64), q0)
+            q1 = std.simd.f32x8.fma(v, std.simd.f32x8.load_slice(row, 8u64), q1)
+            q2 = std.simd.f32x8.fma(v, std.simd.f32x8.load_slice(row, 16u64), q2)
+            q3 = std.simd.f32x8.fma(v, std.simd.f32x8.load_slice(row, 24u64), q3)
+        }
+        j += 1u64
+    }
+    let e0 = std.simd.f32x8.min(std.simd.f32x8.max(q0, zero), one) * std.simd.f32x8.load_slice(w3, 0u64)
+    let e1 = std.simd.f32x8.min(std.simd.f32x8.max(q1, zero), one) * std.simd.f32x8.load_slice(w3, 8u64)
+    let e2 = std.simd.f32x8.min(std.simd.f32x8.max(q2, zero), one) * std.simd.f32x8.load_slice(w3, 16u64)
+    let e3 = std.simd.f32x8.min(std.simd.f32x8.max(q3, zero), one) * std.simd.f32x8.load_slice(w3, 24u64)
+    out += std.simd.f32x8.reduce_add((e0 + e1) + (e2 + e3))
+    std.f32.round(out * 400.0f32).to_i32()
+}

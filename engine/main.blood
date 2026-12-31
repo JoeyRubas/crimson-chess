@@ -32,6 +32,10 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
                 if args.len() > 7u64 { args[7] } else { "x_corr=0" }, att, z)
             return
         }
+        if args.len() > 4u64 && args[0] == "evals" {
+            run_evals(args[1], args[2], args[3], std.num.parse_u64(args[4]) ?? 1000u64, att, z)
+            return
+        }
         if args.len() > 0u64 && args[0] == "perft" {
             let d = if args.len() > 1u64 { std.num.parse_u64(args[1]) ?? 5u64 } else { 5u64 }
             let b = Board.from_fen(STARTPOS_FEN, z)

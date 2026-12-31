@@ -91,6 +91,7 @@ def main():
     ap.add_argument("--samples", type=float, default=60)
     ap.add_argument("--bs", type=int, default=16384)
     ap.add_argument("--lr", type=float, default=2e-3)
+    ap.add_argument("--out", default="", help="folder for the trained networks")
     a = ap.parse_args()
     dev = torch.device("cuda")
     ex = lambda pats: [f for p in pats for f in sorted(glob.glob(p)) if not f.endswith(".lab")]
@@ -146,6 +147,12 @@ def main():
                     w = torch.ones_like(q) if leaf else 0.25 + 0.75 * q
                     num += (((torch.sigmoid(m(us, them, ten, bkt) * 2.0) - tgt(cp, z, leaf)) ** 2) * w).sum().item()
                 res.append(num / len(raw))
+        if a.out:
+            name = f"{a.out}/{spec.replace(',', '_').replace('=', '')}"
+            torch.save({"spec": spec, "sd": m.state_dict()}, name + ".pt")
+            if m.l1n == 16 and m.F == 512:
+                from export_deep import export
+                export(m, name + ".cnn")
         print(f"{spec:58s} games {res[0]:.5f}  leaf-truth {res[1]:.5f}  {el:.0f}s {steps*a.bs/el/1e6:.2f}M/s", flush=True)
 
 
