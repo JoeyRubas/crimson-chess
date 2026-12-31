@@ -50,7 +50,8 @@ def quant(X, w1, b1, w2, b2):
 
 
 def auc(s, y):
-    o = np.lexsort((np.random.default_rng(0).random(len(s)), s)); y = y[o]      # ties in random order; n1 = y.sum()
+    y = y[np.lexsort((np.random.default_rng(0).random(len(s)), s))]      # ties in random order
+    n1 = int(y.sum())
     return ((np.arange(1, len(y) + 1) * y).sum() - n1 * (n1 + 1) / 2) / (n1 * (len(y) - n1))
 
 
