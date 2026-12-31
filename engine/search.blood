@@ -49,7 +49,7 @@ pub fn SearchLimits.nodes(n: u64) -> SearchLimits {
 // How much of the clock one move may use: (aim, ceiling). Units are whatever the clock counts: milliseconds in a real
 // game, nodes in the laboratory, where games under a clock stay repeatable and do not care how busy the machine is.
 @overflow(wrap)
-pub fn allot(prm: [i32; 117], avail: u64, inc: u64, movestogo: u64) -> (u64, u64) {
+pub fn allot(prm: [i32; 120], avail: u64, inc: u64, movestogo: u64) -> (u64, u64) {
     let base = (if movestogo > 0u64 { avail / (movestogo + 1u64) } else { (avail * 10u64) / prm[P_TM_DIV].to_u64() }) + (inc * prm[P_TM_INC].to_u64()) / 100u64
     let soft = std.num.min<u64>(base, avail / 3u64 + 1u64)
     let hard = std.num.min<u64>((base * prm[P_TM_HARD].to_u64()) / 100u64, (avail * 4u64) / 5u64 + 1u64)
@@ -85,7 +85,7 @@ pub struct SearchWorker {
     pub limits: SearchLimits,
     pub flags: InsightFlags,
     pub thread_id: u64,
-    pub prm: [i32; 117],
+    pub prm: [i32; 120],
 
     pub acc: AccStack,
 
@@ -576,6 +576,93 @@ fn update_correction(mut w: SearchWorker, b: Board, sp: u64, residual: i32, dept
 fn adjust_eval(raw: i32, corr: i32, halfmove: u8) -> i32 {
     // Fade towards a draw as the fifty-move counter runs, then apply the learned correction.
     std.num.clamp<i32>((raw * (200i32 - halfmove.to_i32())) / 200i32 + corr, -SCORE_MATE_IN_MAX + 1i32, SCORE_MATE_IN_MAX - 1i32)
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The judge: a tiny network, trained on randomised trials of the engine's own shortcuts (train/judge.py), that says how
+// likely it is that a late move matters. Its first layer is split into a part that is the same for every move of a node
+// and a small part per move.
+
+@derive(Copy)
+struct Bench {
+    sum: simd<i32, 8>,
+    ready: bool,
+    alpha: i32,        // the window it was computed for
+    lnd: i32,
+    kind: u64,         // 0 all-node, 1 cut node, 2 was on the principal variation, 3 is
+}
+
+@inline(always)
+@overflow(wrap)
+fn judge_add(sum: simd<i32, 8>, row: u64, x: i32) -> simd<i32, 8> {
+    std.simd.i32x8.wrapping_add(sum, std.simd.i32x8.load_slice(J_W1, row * 8u64) * std.simd.i32x8.splat(x))
+}
+
+@inline(always)
+fn cl(x: i32, lo: i32, hi: i32) -> i32 { std.num.clamp<i32>(x, lo, hi) }
+
+@inline(always)
+fn flag(c: bool) -> i32 { if c { 1i32 } else { 0i32 } }
+
+@inline(never)
+@overflow(wrap)
+fn judge_node(w: SearchWorker, sp: u64, ply: u64, new_depth: i32, alpha: i32, ev: i32, temp: i32, corr: i32, ttp: TTProbe, pieces: u64, node_flags: u8, tt_noisy: bool, in_chk: bool, is_pv: bool, has_tt_move: bool) -> Bench {
+    let d = std.num.min<i32>(new_depth, 20i32)
+    let gap = if in_chk { 0i32 } else { alpha - ev }
+    let e2 = if in_chk || w.ss_eval[sp - 2u64] == SCORE_NONE { 0i32 } else { ev - w.ss_eval[sp - 2u64] }
+    let e1 = if in_chk || w.ss_eval[sp - 1u64] == SCORE_NONE { 0i32 } else { ev + w.ss_eval[sp - 1u64] }
+    let known = ttp.hit && ttp.bound != TT_NONE
+    let pm = w.ss_move[sp - 1u64]
+    let cutnode = (node_flags & 4u8) != 0u8
+    let tt_pv = (node_flags & 8u8) != 0u8
+    let lnd = w.ln_tab[(d + 1i32).to_u64()]
+    let x: [i32; 29] = [
+        d, lnd, cl(gap, -300i32, 500i32), cl(gap, -50i32, 150i32), cl(gap, 0i32, 500i32), cl(temp, 0i32, 400i32),
+        std.num.min<i32>(if corr < 0i32 { -corr } else { corr }, 100i32), cl(corr, -100i32, 100i32), cl(e2, -200i32, 200i32), cl(e1, -200i32, 200i32),
+        flag(known), if known { cl(ttp.score - alpha, -300i32, 300i32) } else { 0i32 },
+        flag(ttp.bound == TT_UPPER), flag(ttp.bound == TT_LOWER), flag(ttp.bound == TT_EXACT),
+        cl((if ttp.hit { ttp.depth } else { 0i32 }) - d, -8i32, 4i32), pieces.to_i32(), std.num.min<u64>(ply, 30u64).to_i32(),
+        flag((node_flags & 1u8) != 0u8), flag((node_flags & 2u8) != 0u8), flag(cutnode), flag(tt_pv), flag(ttp.hit), flag(tt_noisy),
+        flag(in_chk), flag(is_pv), flag(pm != MOVE_NONE && move_is_capture(pm)), flag(has_tt_move), flag(pm == MOVE_NONE),
+    ]
+    let sum = std.simd.i32x8.load_slice(J_B1, 0u64)
+    for i in 0..J_NODE {
+        if x[i] != 0i32 { sum = judge_add(sum, i, x[i]) }
+    }
+    Bench { sum, ready: true, alpha, lnd, kind: if is_pv { 3u64 } else if tt_pv { 2u64 } else if cutnode { 1u64 } else { 0u64 } }
+}
+
+// Log-odds, in 1024ths, that this move beats the window when searched to full depth.
+@inline(always)
+@overflow(wrap)
+fn judge_move(w: SearchWorker, bn: Bench, nth: i32, hist: i32, short: i32, cuts: i32, is_quiet: bool, gives_chk: bool, killer: bool, losing: bool, pawn: bool) -> i32 {
+    let h = std.num.clamp<i32>(hist, -24000i32, 24000i32) >> 4i32
+    let s = judge_add(bn.sum, 29u64, w.ln_tab[std.num.min<i32>(nth, 63i32).to_u64()])
+    s = judge_add(s, 30u64, std.num.min<i32>(nth, 40i32))
+    s = judge_add(s, 31u64, h)
+    if h < 0i32 { s = judge_add(s, 32u64, h) }
+    s = judge_add(s, 33u64, std.num.clamp<i32>(short, 0i32, 400i32))
+    s = judge_add(s, 34u64, std.num.min<i32>(cuts, 6i32))
+    if is_quiet { s = judge_add(s, 35u64, 1i32) }
+    if gives_chk { s = judge_add(s, 36u64, 1i32) }
+    if killer { s = judge_add(s, 37u64, 1i32) }
+    if losing { s = judge_add(s, 38u64, 1i32) }
+    if pawn { s = judge_add(s, 39u64, 1i32) }
+    let a = std.simd.i32x8.to_array(std.simd.i32x8.max(s, std.simd.i32x8.splat(0i32)))
+    let out: i32 = J_B2
+    for j in 0..J_HID { out += (a[j] >> 6i32) * J_W2[j] }
+    out >> 10i32
+}
+
+// The hand-made formula spends a certain average depth on each kind of node. That average stays; the judge only decides
+// which of its moves get it.
+@inline(always)
+@overflow(wrap)
+fn judged_reduction(w: SearchWorker, bn: Bench, verdict: i32) -> i32 {
+    let k = bn.kind * 4u64
+    let mean_r = J_CLASS[k] + (J_CLASS[k + 1u64] * bn.lnd) / 64i32
+    let mean_v = J_CLASS[k + 2u64] + (J_CLASS[k + 3u64] * bn.lnd) / 64i32
+    mean_r + ((mean_v - verdict) * w.prm[P_JUDGE_GAIN]) / 1024i32
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1150,6 +1237,7 @@ fn alphabeta(
     let thr = threats_by(b, b.side ^ 1u8, att)
     let ph = (b.pawn_hash & PAWN_HIST_MASK) * 768u64
     let us = b.side
+    let pieces = b.occ[2].popcount()
     let has_pieces = b.has_non_pawn_material(us)
     let tgt = Targets { chk: [0u64; 6], hit: [0u64; 6] }
     let pk = Picker { stage: ST_TT, tt_move, i: 0u64, n: 0u64, bad: 0u64, bi: 0u64, skip_quiets: false }
@@ -1159,6 +1247,8 @@ fn alphabeta(
     let moves_played: i32 = 0i32
     let late: i32 = 0i32
     let seen: i32 = 0i32           // moves offered so far, skipped ones included
+    let bn = Bench { sum: std.simd.i32x8.splat(0i32), ready: false, alpha: 0i32, lnd: 0i32, kind: 0u64 }
+    let judging = !is_root && (w.prm[P_JUDGE_GAIN] > 0i32 || w.prm[P_JUDGE_SKIP] > 0i32)
     let quiets_off = false         // during trials the rules only mark the remaining quiet moves, so that some still get a turn
     let q_hidx: [u64; 48] = [0u64; 48]
     let q_pcto: [u64; 48] = [0u64; 48]
@@ -1241,6 +1331,14 @@ fn alphabeta(
             }
         }
 
+        // ---- The judge: can this late quiet move matter at all? ----
+        if judging && w.prm[P_JUDGE_SKIP] > 0i32 && !trial && bet == 0u8 && is_quiet && has_pieces && moves_played >= 2i32 && best_score > -SCORE_MATE_IN_MAX && depth <= 12i32 && !in_chk {
+            if !bn.ready || bn.alpha != alpha { bn = judge_node(w, sp, ply, depth - 1i32 - late, alpha, ev, heat + w.prm[P_HEAT_MID], corr, ttp, pieces, node_flags, tt_noisy, in_chk, is_pv, tt_move != MOVE_NONE) }
+            let chk = ((tgt.chk[piece_type(pc)] >> move_to(m)) & 1u64) != 0u64
+            let v = judge_move(w, bn, seen, hist, alpha - best_score, w.cut_cnt[sp + 1u64], true, chk, w.killers[ply * 2u64] == m || w.killers[ply * 2u64 + 1u64] == m, false, pc % 6u8 == 0u8)
+            if v < -w.prm[P_JUDGE_SKIP] - w.prm[P_JUDGE_SKD] * depth { continue }
+        }
+
         // ---- Extensions: is the hash move the only good one? ----
         let ext: i32 = 0i32
         if !is_root && m == tt_move && !has_excl && depth >= w.prm[P_SE_MIN] && ttp.depth >= depth - 3i32
@@ -1281,6 +1379,10 @@ fn alphabeta(
         // ---- Late move reductions ----
         if trial {
             let n0 = w.nodes
+            let cc = w.cut_cnt[sp + 1u64]       // the search below changes this: note it first, or the answer leaks into the question
+            let rr = reduction(w, r, sp, is_pv, tt_pv, cutnode, improving, gives_chk, tt_noisy, is_quiet, in_chk, hist, corr, heat, alpha - ev)
+            let jb = judge_node(w, sp, ply, new_depth, alpha, ev, heat + w.prm[P_HEAT_MID], corr, ttp, pieces, node_flags, tt_noisy, in_chk, is_pv, tt_move != MOVE_NONE)
+            let vd = judge_move(w, jb, seen, hist, alpha - best_score, cc, is_quiet, gives_chk, w.killers[ply * 2u64] == m || w.killers[ply * 2u64 + 1u64] == m, pk.stage == ST_LOSING, pc % 6u8 == 0u8)
             score = -alphabeta(mut w, mut b, new_depth, -alpha - 1i32, -alpha, ply + 1u64, !cutnode, gives_chk, att, z, tt, net, stop_flag)
             if !w.stopped {
                 let k1 = w.killers[ply * 2u64] == m || w.killers[ply * 2u64 + 1u64] == m
@@ -1289,13 +1391,12 @@ fn alphabeta(
                     | (if in_chk { 256u32 } else { 0u32 }) | (if is_pv { 512u32 } else { 0u32 }) | (if k1 { 1024u32 } else { 0u32 }) | (if pk.stage == ST_LOSING { 2048u32 } else { 0u32 })
                     | (if pm != MOVE_NONE && move_is_capture(pm) { 4096u32 } else { 0u32 }) | (if tt_move != MOVE_NONE { 8192u32 } else { 0u32 })
                     | (if pm == MOVE_NONE { 16384u32 } else { 0u32 }) | (if (pcto / 64u64) % 6u64 == 0u64 { 32768u32 } else { 0u32 })
-                let rr = reduction(w, r, sp, is_pv, tt_pv, cutnode, improving, gives_chk, tt_noisy, is_quiet, in_chk, hist, corr, heat, alpha - ev)
                 let e2 = if in_chk || w.ss_eval[sp - 2u64] == SCORE_NONE { 0i32 } else { ev - w.ss_eval[sp - 2u64] }
                 let e1 = if in_chk || w.ss_eval[sp - 1u64] == SCORE_NONE { 0i32 } else { ev + w.ss_eval[sp - 1u64] }
                 w.audit_buf.push_byte(new_depth.to_u8())
                 w.audit_buf.push_byte(seen.to_u8())
                 w.audit_buf.push_byte(if bet == 0u8 && quiets_off && is_quiet { 10u8 } else { bet })
-                w.audit_buf.push_byte(b.occ[2].popcount().to_u8())
+                w.audit_buf.push_byte(pieces.to_u8())
                 w.audit_buf.push_u32_le(fl)
                 w.audit_buf.push_u16_le(c16(if in_chk { 0i32 } else { alpha - ev }))
                 w.audit_buf.push_u16_le(c16(heat + w.prm[P_HEAT_MID]))
@@ -1308,13 +1409,19 @@ fn alphabeta(
                 w.audit_buf.push_u16_le(c16(alpha - best_score))
                 w.audit_buf.push_u16_le(c16(if ttp.hit && ttp.bound != TT_NONE { ttp.score - alpha } else { 32000i32 }))
                 w.audit_buf.push_byte((if ttp.hit { ttp.depth } else { 0i32 }).to_u8())
-                w.audit_buf.push_byte(ttp.bound | (std.num.min<i32>(w.cut_cnt[sp + 1u64], 15i32).to_u8() << 4u8))
+                w.audit_buf.push_byte(ttp.bound | (std.num.min<i32>(cc, 15i32).to_u8() << 4u8))
                 w.audit_buf.push_u16_le(ply.to_u16())
                 w.audit_buf.push_u32_le(std.num.min<u64>(w.nodes - n0, 4000000000u64).to_u32())
-                w.audit_buf.push_u32_le((pcto * 64u64 + move_from(m)).to_u32())
+                w.audit_buf.push_u16_le((pcto * 64u64 + move_from(m)).to_u16())
+                w.audit_buf.push_u16_le(c16(vd))
             }
         } else if depth >= 2i32 && moves_played > (if is_root { 2i32 } else { 1i32 }) && (is_quiet || pk.stage == ST_LOSING || (!tt_pv && w.prm[P_X_CAPLMR] == 1i32)) {
-            r = reduction(w, r, sp, is_pv, tt_pv, cutnode, improving, gives_chk, tt_noisy, is_quiet, in_chk, hist, corr, heat, alpha - ev)
+            if judging && w.prm[P_JUDGE_GAIN] > 0i32 && moves_played >= 2i32 && best_score > -SCORE_MATE_IN_MAX {
+                if !bn.ready || bn.alpha != alpha { bn = judge_node(w, sp, ply, new_depth, alpha, ev, heat + w.prm[P_HEAT_MID], corr, ttp, pieces, node_flags, tt_noisy, in_chk, is_pv, tt_move != MOVE_NONE) }
+                r = judged_reduction(w, bn, judge_move(w, bn, seen, hist, alpha - best_score, w.cut_cnt[sp + 1u64], is_quiet, gives_chk, w.killers[ply * 2u64] == m || w.killers[ply * 2u64 + 1u64] == m, pk.stage == ST_LOSING, pc % 6u8 == 0u8))
+            } else {
+                r = reduction(w, r, sp, is_pv, tt_pv, cutnode, improving, gives_chk, tt_noisy, is_quiet, in_chk, hist, corr, heat, alpha - ev)
+            }
             if is_quiet && w.prm[P_LMR_THR] != 0i32 {
                 let pt = piece_type(pc)
                 let danger = if pt == PT_KNIGHT || pt == PT_BISHOP { thr.pawn } else if pt == PT_ROOK { thr.minor } else if pt == PT_QUEEN { thr.rook } else { 0u64 }
@@ -1527,7 +1634,8 @@ pub fn search_position(
     }
     for i in 0..16384u64 { w.low_hist[i] = 0i16 }
     w.hot = w.prm[P_HEAT_RFP] != 0i32 || w.prm[P_HEAT_FUT] != 0i32 || w.prm[P_HEAT_RAZ] != 0i32 || w.prm[P_HEAT_LMP] != 0i32
-        || w.prm[P_HEAT_LMR] != 0i32 || w.prm[P_HEAT_NMP] < 2000i32 || w.prm[P_HEAT_HIND] != 0i32 || w.prm[P_X_AUDIT] != 0i32 || w.prm[P_X_TRIAL] != 0i32 || w.prm[P_NMP_PASS] != 0i32
+        || w.prm[P_HEAT_LMR] != 0i32 || w.prm[P_HEAT_NMP] < 600i32 || w.prm[P_HEAT_HIND] != 0i32 || w.prm[P_X_AUDIT] != 0i32 || w.prm[P_X_TRIAL] != 0i32 || w.prm[P_NMP_PASS] != 0i32
+        || w.prm[P_JUDGE_GAIN] != 0i32 || w.prm[P_JUDGE_SKIP] != 0i32
     w.audit_ply = std.u64.MAX
 
     if net.loaded {
