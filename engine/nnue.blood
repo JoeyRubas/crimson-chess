@@ -1417,6 +1417,9 @@ pub fn nnue_evaluate(
     online_w: [f32],
     mut z2_out: [f32],
     need_aux: bool,
+    near: i32,       // where the search window lies, in raw network units
+    gap_mid: i32,    // stop at the quick output when it is further than this from the window (0 = never stop)
+    gap_top: i32,    // the same for the attack layer
 ) -> EvalOutput {
     let stm = if b.side == WHITE { acc_w } else { acc_b }
     let ntm = if b.side == WHITE { acc_b } else { acc_w }
@@ -1468,10 +1471,11 @@ pub fn nnue_evaluate(
 
     let raw_cp = (val_scaled * 400i32) / 16320i32
 
-    // Fast exit for qsearch (75% of all nodes!): skip Deep Trunk / Volatility / Online / Policy!
-    if !need_aux {
+    // The quick output is enough for quiescence, and wherever it lands far from the window.
+    if !need_aux || (gap_mid > 0i32 && (raw_cp - near > gap_mid || near - raw_cp > gap_mid)) {
+        let q = std.num.clamp<i32>(raw_cp, -SCORE_MATE_IN_MAX + 200i32, SCORE_MATE_IN_MAX - 200i32)
         return EvalOutput {
-            score: std.num.clamp<i32>(raw_cp, -SCORE_MATE_IN_MAX + 200i32, SCORE_MATE_IN_MAX - 200i32),
+            score: if net.grid.loaded { q & -2i32 } else { q },
             volatility: 60i32,
             tempo: 0i32,
         }
@@ -1637,8 +1641,13 @@ pub fn nnue_evaluate(
         }
     }
     let deep_cp = (deep_sum * 400i32) / 32640i32
+    let asked = false
     if net.grid.loaded {
-        deep_cp += grid_evaluate(net.grid, b, att, stm, ntm, z2, out_bucket)
+        let off = raw_cp + deep_cp - near
+        if gap_top == 0i32 || (off <= gap_top && -off <= gap_top) {
+            deep_cp += grid_evaluate(net.grid, b, att, stm, ntm, z2, out_bucket)
+            asked = true
+        }
     }
     if flags.use_online_adapt {
         online_adj = std.num.clamp<i32>(acc_f.to_i32(), -120i32, 120i32)
@@ -1654,8 +1663,10 @@ pub fn nnue_evaluate(
         vol_cp = std.num.clamp<i32>((vsum * 100i32) / 32640i32, 15i32, 260i32)
     }
 
+    // With an attack layer the lowest bit of a score says whether that layer was asked, so the hash table remembers it.
+    let full = std.num.clamp<i32>(raw_cp + deep_cp + online_adj, -SCORE_MATE_IN_MAX + 200i32, SCORE_MATE_IN_MAX - 200i32)
     EvalOutput {
-        score: std.num.clamp<i32>(raw_cp + deep_cp + online_adj, -SCORE_MATE_IN_MAX + 200i32, SCORE_MATE_IN_MAX - 200i32),
+        score: if !net.grid.loaded { full } else if asked { full | 1i32 } else { full & -2i32 },
         volatility: vol_cp,
         tempo: 0i32,
     }

@@ -131,3 +131,4 @@ x_path               0     0  1    0     # sampled leaves carry the evaluations 
 x_qtop               0     0  1000    0     # quiescence asks the full network: 0 never, 1 always, more = only when the quick answer is this close to the window
 tn_main              0     0  2000    0     # the tiny network settles a main-search node alone when it is this far outside the window (0 = off)
 tn_qs                0     0  2000    0     # ... a quiescence node
+x_mtop               0     0  2000    0     # the main search asks the attack layer only when the cheap score is this close to the window, plus 64 per ply of depth (0 = always)

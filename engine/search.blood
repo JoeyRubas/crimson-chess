@@ -49,7 +49,7 @@ pub fn SearchLimits.nodes(n: u64) -> SearchLimits {
 // How much of the clock one move may use: (aim, ceiling). Units are whatever the clock counts: milliseconds in a real
 // game, nodes in the laboratory, where games under a clock stay repeatable and do not care how busy the machine is.
 @overflow(wrap)
-pub fn allot(prm: [i32; 131], avail: u64, inc: u64, movestogo: u64) -> (u64, u64) {
+pub fn allot(prm: [i32; 132], avail: u64, inc: u64, movestogo: u64) -> (u64, u64) {
     let base = (if movestogo > 0u64 { avail / (movestogo + 1u64) } else { (avail * 10u64) / prm[P_TM_DIV].to_u64() }) + (inc * prm[P_TM_INC].to_u64()) / 100u64
     let soft = std.num.min<u64>(base, avail / 3u64 + 1u64)
     let hard = std.num.min<u64>((base * prm[P_TM_HARD].to_u64()) / 100u64, (avail * 4u64) / 5u64 + 1u64)
@@ -85,7 +85,7 @@ pub struct SearchWorker {
     pub limits: SearchLimits,
     pub flags: InsightFlags,
     pub thread_id: u64,
-    pub prm: [i32; 131],
+    pub prm: [i32; 132],
 
     pub acc: AccStack,
     pub tiny: Vec<i16>,                 // the tiny network's accumulators, both sides, every ply
@@ -242,7 +242,7 @@ pub fn SearchWorker.decay_online_weights(mut w: SearchWorker) {
 }
 
 @inline(always)
-pub fn eval_pos(mut w: SearchWorker, b: Board, ply: u64, att: AttackTables, net: CrimsonNet, need_aux: bool) -> EvalOutput {
+pub fn eval_pos(mut w: SearchWorker, b: Board, ply: u64, att: AttackTables, net: CrimsonNet, need_aux: bool, near: i32, gap_mid: i32, gap_top: i32) -> EvalOutput {
     if net.loaded {
         acc_ensure(mut w.acc, net, b, ply)
         let a_off = ply * NN_MAX_FT_OUT
@@ -262,6 +262,9 @@ pub fn eval_pos(mut w: SearchWorker, b: Board, ply: u64, att: AttackTables, net:
             w.online_w.view_of()[o_off..(o_off + NN_MAX_LATENT)],
             mut w.latent_stack.slice_mut(z_off, z_off + NN_MAX_LATENT),
             need_aux,
+            near,
+            gap_mid,
+            gap_top,
         )
     } else {
         evaluate_bootstrap(b, att)
@@ -934,7 +937,7 @@ fn qsearch(
         return draw_score(w.nodes)
     }
     if ply >= MAX_PLY - 2u64 {
-        return if in_chk { 0i32 } else { eval_pos(mut w, b, ply, att, net, false).score }
+        return if in_chk { 0i32 } else { eval_pos(mut w, b, ply, att, net, false, 0i32, 0i32, 0i32).score }
     }
 
     let sp = ply + SS
@@ -960,9 +963,11 @@ fn qsearch(
             let high = adjust_eval(q.2, c, b.halfmove) + w.prm[P_TN_QS] + w.prm[P_QS_FUT] + top_prize(b)
             if high <= alpha { return high }
         }
-        raw_eval = if known { ttp.static_eval } else { eval_pos(mut w, b, ply, att, net, w.prm[P_X_QTOP] == 1i32).score }
+        let corr = correction(w, b, sp)
+        let qtop = w.prm[P_X_QTOP]
+        raw_eval = if known { ttp.static_eval } else { eval_pos(mut w, b, ply, att, net, qtop > 0i32, beta - corr, if qtop > 1i32 { qtop } else { 0i32 }, 0i32).score }
         if w.nodes >= w.leaf_next && !ttp.hit { sample_leaf(mut w, b, att, raw_eval, ply, true) }
-        let ev = adjust_eval(raw_eval, correction(w, b, sp), b.halfmove)
+        let ev = adjust_eval(raw_eval, corr, b.halfmove)
         w.ss_eval[sp] = ev
         best_score = ev
         if ttp.hit && (ttp.bound & (if ttp.score > ev { TT_LOWER } else { TT_UPPER })) != 0u8 {
@@ -1097,7 +1102,7 @@ fn alphabeta(
             return draw_score(w.nodes)
         }
         if ply >= MAX_PLY - 4u64 {
-            return if in_chk { 0i32 } else { eval_pos(mut w, b, ply, att, net, false).score }
+            return if in_chk { 0i32 } else { eval_pos(mut w, b, ply, att, net, false, 0i32, 0i32, 0i32).score }
         }
         alpha = std.num.max<i32>(alpha, -SCORE_MATE + ply.to_i32())
         beta = std.num.min<i32>(beta, SCORE_MATE - ply.to_i32() - 1i32)
@@ -1141,7 +1146,11 @@ fn alphabeta(
         est = ev
         heat = w.ss_heat[sp]
     } else {
+        corr = correction(w, b, sp)
+        let gap = if w.prm[P_X_MTOP] > 0i32 && !is_pv { w.prm[P_X_MTOP] + 64i32 * depth } else { 0i32 }
         let known = ttp.hit && ttp.static_eval != SCORE_NONE && w.prm[P_X_TTEV] == 1i32
+            // A quick answer left behind by quiescence is good enough only where the attack layer would not have been asked.
+            && (!net.grid.loaded || (ttp.static_eval & 1i32) == 1i32 || (gap > 0i32 && (ttp.static_eval + corr - beta > gap || beta - ttp.static_eval - corr > gap)))
         if !known && !is_pv && w.prm[P_TN_MAIN] > 0i32 && net.tiny.loaded && depth <= w.prm[P_RFP_DEP] && (!tt_pv || w.prm[P_X_RFPPV] == 1i32) && beta > -SCORE_MATE_IN_MAX {
             // The same shortcut for reverse futility: even the floor clears beta by the largest margin that rule could ask for.
             let q = tiny_ask(net.tiny, w.tiny.view_of(), ply, b)
@@ -1160,9 +1169,8 @@ fn alphabeta(
                 return beta + ((mid - beta) * w.prm[P_RFP_BLEND]) / 1024i32
             }
         }
-        raw_eval = if known { ttp.static_eval } else { eval_pos(mut w, b, ply, att, net, true).score }
+        raw_eval = if known { ttp.static_eval } else { eval_pos(mut w, b, ply, att, net, true, beta - corr, 0i32, gap).score }
         if w.nodes >= w.leaf_next && !ttp.hit { sample_leaf(mut w, b, att, raw_eval, ply, false) }
-        corr = correction(w, b, sp)
         ev = adjust_eval(raw_eval, corr, b.halfmove)
         w.ss_eval[sp] = ev
         est = ev
@@ -1760,7 +1768,7 @@ pub fn search_position(
         if net.tiny.loaded { tiny_root(net.tiny, b, mut w.tiny.slice_mut(0u64, 2u64 * TN_W)) }
     }
 
-    let root_ev = eval_pos(mut w, b, 0u64, att, net, true)
+    let root_ev = eval_pos(mut w, b, 0u64, att, net, true, 0i32, 0i32, 0i32)
     let root_ml = MoveList.new()
     gen_legal_moves(b, att, false, mut root_ml)
     let root_in_chk = b.in_check(att)

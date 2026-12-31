@@ -3,7 +3,7 @@ namespace crimson
 // In-process self-play laboratory: two parameter sets of the same engine play paired games on every core, with no UCI
 // overhead. `duel` measures a difference; `spsa` (below) follows it.
 
-pub fn apply_params(mut prm: [i32; 131], spec: str) {
+pub fn apply_params(mut prm: [i32; 132], spec: str) {
     // "name=value,name=value"
     if spec.is_empty() || spec == "-" { return }
     let parts = spec.split(",")
@@ -40,7 +40,7 @@ fn parse_budget(s: str, soft: bool) -> Budget {
     }
 }
 
-fn move_limits(bud: Budget, prm: [i32; 131], left: u64) -> SearchLimits {
+fn move_limits(bud: Budget, prm: [i32; 132], left: u64) -> SearchLimits {
     if bud.bank == 0u64 { return bud.fixed }
     let share = allot(prm, left, bud.inc, 0u64)
     SearchLimits { max_depth: 64i32, max_nodes: share.1, soft_nodes: share.0, soft_ms: 0u64, hard_ms: 0u64, infinite: false, silent: true, clocked: true }
@@ -237,7 +237,7 @@ pub fn run_screen(
         for tid in 0..threads {
             let t = fork {
                 let list = ideas.split(",")
-                let base: [i32; 131] = PARAM_DEF
+                let base: [i32; 132] = PARAM_DEF
                 apply_params(mut base, base_spec)
                 let wa = SearchWorker.new(0u64, InsightFlags.all_on())
                 let wb = SearchWorker.new(0u64, InsightFlags.all_on())
@@ -408,7 +408,7 @@ pub fn run_mine(
     z: Zobrist,
 ) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
     let net = CrimsonNet.load(net_path)
-    let start_prm: [i32; 131] = PARAM_DEF
+    let start_prm: [i32; 132] = PARAM_DEF
     apply_params(mut start_prm, spec)
     let theta = Vec.filled<f64>(NP, 0.0f64)
     for i in 0..NP { theta[i] = start_prm[i].to_f64() }
@@ -449,7 +449,7 @@ pub fn run_mine(
                 let buf = std.bytes.Bytes.with_capacity(262144u64)
                 let pend = Vec.with_capacity<PendingSample>(360u64)
                 let base = Vec.filled<f64>(NP, 0.0f64)
-                let flips: [i32; 131] = [0i32; 131]
+                let flips: [i32; 132] = [0i32; 132]
                 let n: u64 = 0u64
                 while true {
                     let k = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
@@ -690,7 +690,7 @@ pub fn run_evals(in_path: str, out_path: str, net_path: str, count: u64, tempo: 
     for k in 0..n {
         let b = unpack_board(all[(k * 52u64)..(k * 52u64 + 52u64)], z)
         acc_reset_root(mut w.acc, net, b)
-        let v = if tempo { nnue_tempo(net, w.acc.white.view_of()[0u64..net.ft_out], w.acc.black.view_of()[0u64..net.ft_out], b, extract_tension_masks(b, att)) } else { eval_pos(mut w, b, 0u64, att, net, true).score }
+        let v = if tempo { nnue_tempo(net, w.acc.white.view_of()[0u64..net.ft_out], w.acc.black.view_of()[0u64..net.ft_out], b, extract_tension_masks(b, att)) } else { eval_pos(mut w, b, 0u64, att, net, true, 0i32, 0i32, 0i32).score }
         out.push_u16_le(v.to_u16())
     }
     write_file(out_path, out) catch { _ => () }
@@ -699,9 +699,9 @@ pub fn run_evals(in_path: str, out_path: str, net_path: str, count: u64, tempo: 
     acc_reset_root(mut w.acc, net, b)
     let s: i32 = 0i32
     let t0 = std.perf.now_ns()
-    for _ in 0..500000u64 { s += eval_pos(mut w, b, 0u64, att, net, false).score }
+    for _ in 0..500000u64 { s += eval_pos(mut w, b, 0u64, att, net, false, 0i32, 0i32, 0i32).score }
     let t1 = std.perf.now_ns()
-    for _ in 0..500000u64 { s += eval_pos(mut w, b, 0u64, att, net, true).score }
+    for _ in 0..500000u64 { s += eval_pos(mut w, b, 0u64, att, net, true, 0i32, 0i32, 0i32).score }
     let t2 = std.perf.now_ns()
     let _ = std.sys.Stdio.write_out("version ${net.version}: $n evals written, ${(t1 - t0) / 500000u64} ns quick, ${(t2 - t1) / 500000u64} ns full, ${s.black_box() & 1i32}\n") catch { _ => () }
 }

@@ -357,7 +357,7 @@ pub fn run_uci(default_net_path: str, att: AttackTables, z: Zobrist) needs { std
             if net.loaded {
                 acc_reset_root(mut worker.acc, net, board)
             }
-            let ev = eval_pos(mut worker, board, 0u64, att, net, true)
+            let ev = eval_pos(mut worker, board, 0u64, att, net, true, 0i32, 0i32, 0i32)
             write_line("eval: ${ev.score} cp, volatility: ${ev.volatility} cp (nnue=${net.loaded})")
         } else if cmd == "stop" {
             stop_flag.store(true, std.sync.Ordering.Relaxed)
