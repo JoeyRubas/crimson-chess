@@ -128,3 +128,6 @@ x_rfppv              1     0     1    0     # allow reverse futility on nodes th
 x_audit              0     0 65536    0     # look behind one pruning decision in this many and write down whether it was right
 x_trial              0     0 65536    0     # randomised trial: one late move in this many is searched to full depth whatever the rules say
 x_path               0     0  1    0     # sampled leaves carry the evaluations of the four positions before them
+x_qtop               0     0  1000    0     # quiescence asks the full network: 0 never, 1 always, more = only when the quick answer is this close to the window
+tn_main              0     0  2000    0     # the tiny network settles a main-search node alone when it is this far outside the window (0 = off)
+tn_qs                0     0  2000    0     # ... a quiescence node

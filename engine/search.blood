@@ -49,7 +49,7 @@ pub fn SearchLimits.nodes(n: u64) -> SearchLimits {
 // How much of the clock one move may use: (aim, ceiling). Units are whatever the clock counts: milliseconds in a real
 // game, nodes in the laboratory, where games under a clock stay repeatable and do not care how busy the machine is.
 @overflow(wrap)
-pub fn allot(prm: [i32; 128], avail: u64, inc: u64, movestogo: u64) -> (u64, u64) {
+pub fn allot(prm: [i32; 131], avail: u64, inc: u64, movestogo: u64) -> (u64, u64) {
     let base = (if movestogo > 0u64 { avail / (movestogo + 1u64) } else { (avail * 10u64) / prm[P_TM_DIV].to_u64() }) + (inc * prm[P_TM_INC].to_u64()) / 100u64
     let soft = std.num.min<u64>(base, avail / 3u64 + 1u64)
     let hard = std.num.min<u64>((base * prm[P_TM_HARD].to_u64()) / 100u64, (avail * 4u64) / 5u64 + 1u64)
@@ -85,7 +85,7 @@ pub struct SearchWorker {
     pub limits: SearchLimits,
     pub flags: InsightFlags,
     pub thread_id: u64,
-    pub prm: [i32; 128],
+    pub prm: [i32; 131],
 
     pub acc: AccStack,
 
@@ -254,6 +254,7 @@ pub fn eval_pos(mut w: SearchWorker, b: Board, ply: u64, att: AttackTables, net:
             w.acc.white.view_of()[a_off..(a_off + net.ft_out)],
             w.acc.black.view_of()[a_off..(a_off + net.ft_out)],
             b,
+            att,
             tm,
             w.flags,
             w.online_w.view_of()[o_off..(o_off + NN_MAX_LATENT)],
@@ -929,7 +930,7 @@ fn qsearch(
     let best_score: i32 = -SCORE_INF
     let fut_base: i32 = -SCORE_INF
     if !in_chk {
-        raw_eval = if ttp.hit && ttp.static_eval != SCORE_NONE { ttp.static_eval } else { eval_pos(mut w, b, ply, att, net, false).score }
+        raw_eval = if ttp.hit && ttp.static_eval != SCORE_NONE { ttp.static_eval } else { eval_pos(mut w, b, ply, att, net, w.prm[P_X_QTOP] == 1i32).score }
         if w.nodes >= w.leaf_next && !ttp.hit { sample_leaf(mut w, b, att, raw_eval, ply, true) }
         let ev = adjust_eval(raw_eval, correction(w, b, sp), b.halfmove)
         w.ss_eval[sp] = ev

@@ -74,6 +74,7 @@ pub struct CrimsonNet {
     pub pol_v_w: Vec<i32>,       // v8/v9: 16 * 256 (4 ranks * 64 to squares)
     pub pol_v_b: Vec<i32>,       // v8/v9: 256
     pub deep: DeepHead,          // CRMN0010 only
+    pub grid: GridNet,           // attack layer, when the file carries one
 }
 
 pub fn CrimsonNet.empty() -> CrimsonNet {
@@ -106,6 +107,7 @@ pub fn CrimsonNet.empty() -> CrimsonNet {
         pol_v_w: Vec.new<i32>(),
         pol_v_b: Vec.new<i32>(),
         deep: DeepHead.empty(),
+        grid: GridNet.empty(),
     }
 }
 
@@ -341,6 +343,7 @@ pub fn CrimsonNet.load(path: str) -> CrimsonNet needs { std.sys.Fs } {
         pol_v_w,
         pol_v_b,
         deep: DeepHead.empty(),
+        grid: if is_v8 && ft_out == 512u64 { GridNet.read(d, expected) } else { GridNet.empty() },
     }
 }
 
@@ -1397,6 +1400,7 @@ pub fn nnue_evaluate(
     acc_w: [i16],
     acc_b: [i16],
     b: Board,
+    att: AttackTables,
     tm: (u64, u64),
     flags: InsightFlags,
     online_w: [f32],
@@ -1622,6 +1626,17 @@ pub fn nnue_evaluate(
         }
     }
     let deep_cp = (deep_sum * 400i32) / 32640i32
+    if net.grid.loaded {
+        idx = 0u64
+        while idx < 256u64 {
+            let na = std.simd.i16x16.to_array(std.simd.i16x16.min(std.simd.i16x16.max(std.simd.i16x16.load_slice(ntm, idx), vzero), v255))
+            for k in 0..16u64 {
+                act_stm[256u64 + idx + k] = (na[k] >> 1i16).to_i8()
+            }
+            idx += 16u64
+        }
+        deep_cp += grid_evaluate(net.grid, b, att, act_stm, z2, out_bucket)
+    }
     if flags.use_online_adapt {
         online_adj = std.num.clamp<i32>(acc_f.to_i32(), -120i32, 120i32)
     }
@@ -1817,6 +1832,7 @@ test "incremental accumulator matches full refresh bit-for-bit" {
         pol_v_w: Vec.new<i32>(),
         pol_v_b: Vec.new<i32>(),
         deep: DeepHead.empty(),
+        grid: GridNet.empty(),
     }
 
     let b = Board.from_fen("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1", z)

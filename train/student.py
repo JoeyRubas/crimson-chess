@@ -16,6 +16,7 @@ import argparse, glob, math, os, time
 import numpy as np
 import torch
 import torch.nn.functional as F
+from export_grid import append_grid
 from train_crimson import CrimsonNetV6, EVAL_SCALE, FT_SHARED
 
 REC, K = 52, 200.0
@@ -384,6 +385,8 @@ def main():
         del keep
     torch.save(m.state_dict(), a.out.replace(".cnn", ".pt"))
     m.export_cnn(a.out)
+    if m.grid is not None:
+        append_grid(m.state_dict(), a.out)
 
 
 if __name__ == "__main__":

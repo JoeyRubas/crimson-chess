@@ -1,0 +1,210 @@
+namespace crimson
+
+// One round of message passing over the attack graph, on top of the accumulator network.
+//   1. every attacker adds a 64-byte vector, which depends only on what kind of piece it is, to each square it attacks;
+//   2. each square clips what it received, so "attacked twice, defended once" is something it can represent, and weighs it
+//      by whatever stands there;
+//   3. the 64 squares are added up into 16 numbers;
+//   4. 32 neurons read those together with the network's own activations and correct the score.
+// Attention would have to learn who looks at whom. Chess already knows: the edges come from the move generator.
+
+pub const GR_D: u64 = 64u64          // bytes per square
+pub const GR_N: u64 = 16u64          // sums
+pub const GR_H: u64 = 32u64          // neurons
+
+pub struct GridNet {
+    pub loaded: bool,
+    pub u: Vec<i8>,       // 12 * 64: what an attacker sends (1.0 = 32)
+    pub b: Vec<i8>,       // 64: where every square starts
+    pub v: Vec<i8>,       // 16 * 64 * 64: what stands there (0 empty, 1-6 own, 7-12 theirs), square, channel (1.0 = 64)
+    pub a: Vec<i8>,       // 4 groups * 16 blocks * 8 neurons * 32 activations (1.0 = 64)
+    pub c: Vec<f32>,      // 32 inputs * 32 neurons, input scales folded in
+    pub cb: Vec<f32>,     // 8 * 32
+    pub o: Vec<f32>,      // 8 * 32, in centipawns
+    pub lin: Vec<f32>,    // 8 * 16, in centipawns
+}
+
+pub fn GridNet.empty() -> GridNet {
+    GridNet { loaded: false, u: Vec.new<i8>(), b: Vec.new<i8>(), v: Vec.new<i8>(), a: Vec.new<i8>(), c: Vec.new<f32>(), cb: Vec.new<f32>(), o: Vec.new<f32>(), lin: Vec.new<f32>() }
+}
+
+// Reads the block that follows an ordinary network file: "GRID", channels, sums, neurons, then the tables.
+@overflow(wrap)
+pub fn GridNet.read(d: [u8], start: u64) -> GridNet {
+    let g = GridNet.empty()
+    let need = start + 16u64 + 12u64 * GR_D + GR_D + 13u64 * 64u64 * GR_D + GR_H * 512u64 + 4u64 * (GR_H * 32u64 + 8u64 * GR_H * 2u64 + 8u64 * GR_N)
+    if d.len() < need || d[start] != 71u8 || d[start + 1u64] != 82u8 || d[start + 2u64] != 73u8 || d[start + 3u64] != 68u8 { return g }
+    if read_i32_le(d, start + 4u64) != 64i32 || read_i32_le(d, start + 8u64) != 16i32 || read_i32_le(d, start + 12u64) != 32i32 { return g }
+    let pos = start + 16u64
+    g.u = Vec.filled<i8>(12u64 * GR_D, 0i8)
+    for i in 0..(12u64 * GR_D) { g.u[i] = d[pos + i].to_i8() }
+    pos += 12u64 * GR_D
+    g.b = Vec.filled<i8>(GR_D, 0i8)
+    for i in 0..GR_D { g.b[i] = d[pos + i].to_i8() }
+    pos += GR_D
+    g.v = Vec.filled<i8>(65536u64, 0i8)
+    for i in 0..(13u64 * 64u64 * GR_D) { g.v[i] = d[pos + i].to_i8() }
+    pos += 13u64 * 64u64 * GR_D
+    g.a = Vec.filled<i8>(GR_H * 512u64, 0i8)
+    for r in 0..GR_H {
+        for i in 0..512u64 {
+            g.a[(r / 8u64) * 4096u64 + (i / 32u64) * 256u64 + (r % 8u64) * 32u64 + i % 32u64] = d[pos + r * 512u64 + i].to_i8()
+        }
+    }
+    pos += GR_H * 512u64
+    g.c = read_f32s(d, mut pos, GR_H * 32u64)
+    g.cb = read_f32s(d, mut pos, 8u64 * GR_H)
+    g.o = read_f32s(d, mut pos, 8u64 * GR_H)
+    g.lin = read_f32s(d, mut pos, 8u64 * GR_N)
+    g.loaded = true
+    g
+}
+
+@inline(always)
+@overflow(wrap)
+fn send(mut f: [i8; 4096], to: u64, u: [i8], kind: u64) {
+    let row = u[(kind * 64u64)..(kind * 64u64 + 64u64)]
+    let u0 = std.simd.i8x32.load_slice(row, 0u64)
+    let u1 = std.simd.i8x32.load_slice(row, 32u64)
+    let bb = to
+    while bb != 0u64 {
+        let o = (pop_lsb(mut bb) & 63u64) * 64u64
+        let x0 = std.simd.i8x32.sat_add(std.simd.i8x32.load_slice(f, o), u0)
+        let x1 = std.simd.i8x32.sat_add(std.simd.i8x32.load_slice(f, o + 32u64), u1)
+        std.simd.i8x32.store_slice(x0, mut f, o)
+        std.simd.i8x32.store_slice(x1, mut f, o + 32u64)
+    }
+}
+
+// Eight neurons over the 512 activations.
+@inline(always)
+@overflow(wrap)
+fn neurons8(act: [i8; 512], w: [i8]) -> simd<f32, 8> {
+    let z = std.simd.i32x8.splat(0i32)
+    let a0 = z
+    let a1 = z
+    let a2 = z
+    let a3 = z
+    let a4 = z
+    let a5 = z
+    let a6 = z
+    let a7 = z
+    let k: u64 = 0u64
+    while k < 16u64 {
+        let x = std.simd.i8x32.load_slice(act, k * 32u64)
+        let ww = w[(k * 256u64)..(k * 256u64 + 256u64)]
+        a0 = std.simd.i8x32.sdot(a0, x, std.simd.i8x32.load_slice(ww, 0u64))
+        a1 = std.simd.i8x32.sdot(a1, x, std.simd.i8x32.load_slice(ww, 32u64))
+        a2 = std.simd.i8x32.sdot(a2, x, std.simd.i8x32.load_slice(ww, 64u64))
+        a3 = std.simd.i8x32.sdot(a3, x, std.simd.i8x32.load_slice(ww, 96u64))
+        a4 = std.simd.i8x32.sdot(a4, x, std.simd.i8x32.load_slice(ww, 128u64))
+        a5 = std.simd.i8x32.sdot(a5, x, std.simd.i8x32.load_slice(ww, 160u64))
+        a6 = std.simd.i8x32.sdot(a6, x, std.simd.i8x32.load_slice(ww, 192u64))
+        a7 = std.simd.i8x32.sdot(a7, x, std.simd.i8x32.load_slice(ww, 224u64))
+        k += 1u64
+    }
+    let s: [i32; 8] = [
+        std.simd.i32x8.reduce_add(a0), std.simd.i32x8.reduce_add(a1), std.simd.i32x8.reduce_add(a2), std.simd.i32x8.reduce_add(a3),
+        std.simd.i32x8.reduce_add(a4), std.simd.i32x8.reduce_add(a5), std.simd.i32x8.reduce_add(a6), std.simd.i32x8.reduce_add(a7),
+    ]
+    std.simd.i32x8.to_f32(std.simd.i32x8.load_slice(s, 0u64)) * std.simd.f32x8.splat(1.0f32 / 8160.0f32)
+}
+
+// The correction in centipawns for the side to move. act: own then their 256 activations (0..127); z: the 16 hidden units (0..127).
+@overflow(wrap)
+pub fn grid_evaluate(g: GridNet, b: Board, att: AttackTables, act: [i8; 512], z: [i32; 16], bucket: u64) -> i32 {
+    let u = g.u.view_of()[0u64..768u64]
+    let v = g.v.view_of()[0u64..65536u64]
+    let f: [i8; 4096] = [0i8; 4096]
+    let b0 = std.simd.i8x32.load_slice(g.b.view_of(), 0u64)
+    let b1 = std.simd.i8x32.load_slice(g.b.view_of(), 32u64)
+    let s: u64 = 0u64
+    while s < 64u64 {
+        std.simd.i8x32.store_slice(b0, mut f, s * 64u64)
+        std.simd.i8x32.store_slice(b1, mut f, s * 64u64 + 32u64)
+        s += 1u64
+    }
+    let occ = b.occ[2]
+    let us = b.side.to_u64()
+    for c in 0..2u64 {
+        let base = c * 6u64
+        let kind = if c == us { 0u64 } else { 6u64 }
+        let p = b.pieces[base]
+        let west = p & 0xfefefefefefefefeu64
+        let east = p & 0x7f7f7f7f7f7f7f7fu64
+        send(mut f, if c == 0u64 { west << 7u64 } else { west >> 9u64 }, u, kind)
+        send(mut f, if c == 0u64 { east << 9u64 } else { east >> 7u64 }, u, kind)
+        let bb = b.pieces[base + 1u64]
+        while bb != 0u64 { send(mut f, att.knight[pop_lsb(mut bb)], u, kind + 1u64) }
+        bb = b.pieces[base + 2u64]
+        while bb != 0u64 { send(mut f, att.bishop_attacks(pop_lsb(mut bb), occ), u, kind + 2u64) }
+        bb = b.pieces[base + 3u64]
+        while bb != 0u64 { send(mut f, att.rook_attacks(pop_lsb(mut bb), occ), u, kind + 3u64) }
+        bb = b.pieces[base + 4u64]
+        while bb != 0u64 {
+            let q = pop_lsb(mut bb)
+            send(mut f, att.rook_attacks(q, occ) | att.bishop_attacks(q, occ), u, kind + 4u64)
+        }
+        send(mut f, att.king[b.king_sq[c].to_u64()], u, kind + 5u64)
+    }
+
+    // The mover's board: black is turned around, and a king on the right half is mirrored to the left.
+    let flip = if us == 0u64 { 0u64 } else { 56u64 }
+    let turn = flip ^ (if ((b.king_sq[us].to_u64() ^ flip) & 7u64) >= 4u64 { 7u64 } else { 0u64 })
+    let who: [u64; 16] = [0u64; 16]
+    for t in 0..6u64 {
+        who[us * 6u64 + t] = (t + 1u64) * 4096u64
+        who[(us ^ 1u64) * 6u64 + t] = (t + 7u64) * 4096u64
+    }
+    let zi = std.simd.i32x8.splat(0i32)
+    let zb = std.simd.i8x32.splat(0i8)
+    let h0: [simd<i32, 8>; 4] = [zi; 4]
+    let h1: [simd<i32, 8>; 4] = [zi; 4]
+    s = 0u64
+    while s < 64u64 {
+        for k in 0..4u64 {
+            let sq = s + k
+            let row = (who[b.mailbox[sq].to_u64() & 15u64] + ((sq ^ turn) & 63u64) * 64u64) & 65472u64
+            let x0 = std.simd.i8x32.max(std.simd.i8x32.load_slice(f, sq * 64u64), zb)
+            let x1 = std.simd.i8x32.max(std.simd.i8x32.load_slice(f, sq * 64u64 + 32u64), zb)
+            h0[k] = std.simd.i8x32.sdot(h0[k], x0, std.simd.i8x32.load_slice(v, row))
+            h1[k] = std.simd.i8x32.sdot(h1[k], x1, std.simd.i8x32.load_slice(v, row + 32u64))
+        }
+        s += 4u64
+    }
+    let x: [f32; 32] = [0.0f32; 32]
+    let e0 = std.simd.i32x8.to_f32(std.simd.i32x8.wrapping_add(std.simd.i32x8.wrapping_add(h0[0], h0[1]), std.simd.i32x8.wrapping_add(h0[2], h0[3])))
+    let e1 = std.simd.i32x8.to_f32(std.simd.i32x8.wrapping_add(std.simd.i32x8.wrapping_add(h1[0], h1[1]), std.simd.i32x8.wrapping_add(h1[2], h1[3])))
+    std.simd.f32x8.store_slice(e0, mut x, 0u64)
+    std.simd.f32x8.store_slice(e1, mut x, 8u64)
+    std.simd.f32x8.store_slice(std.simd.i32x8.to_f32(std.simd.i32x8.load_slice(z, 0u64)), mut x, 16u64)
+    std.simd.f32x8.store_slice(std.simd.i32x8.to_f32(std.simd.i32x8.load_slice(z, 8u64)), mut x, 24u64)
+
+    let a = g.a.view_of()[0u64..16384u64]
+    let cb = g.cb.view_of()[(bucket * 32u64)..(bucket * 32u64 + 32u64)]
+    let q0 = std.simd.f32x8.load_slice(cb, 0u64) + neurons8(act, a[0u64..4096u64])
+    let q1 = std.simd.f32x8.load_slice(cb, 8u64) + neurons8(act, a[4096u64..8192u64])
+    let q2 = std.simd.f32x8.load_slice(cb, 16u64) + neurons8(act, a[8192u64..12288u64])
+    let q3 = std.simd.f32x8.load_slice(cb, 24u64) + neurons8(act, a[12288u64..16384u64])
+    let c = g.c.view_of()[0u64..1024u64]
+    let j: u64 = 0u64
+    while j < 32u64 {
+        let t = std.simd.f32x8.splat(x[j])
+        let row = c[(j * 32u64)..(j * 32u64 + 32u64)]
+        q0 = std.simd.f32x8.fma(t, std.simd.f32x8.load_slice(row, 0u64), q0)
+        q1 = std.simd.f32x8.fma(t, std.simd.f32x8.load_slice(row, 8u64), q1)
+        q2 = std.simd.f32x8.fma(t, std.simd.f32x8.load_slice(row, 16u64), q2)
+        q3 = std.simd.f32x8.fma(t, std.simd.f32x8.load_slice(row, 24u64), q3)
+        j += 1u64
+    }
+    let o = g.o.view_of()[(bucket * 32u64)..(bucket * 32u64 + 32u64)]
+    let lin = g.lin.view_of()[(bucket * 16u64)..(bucket * 16u64 + 16u64)]
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let r = std.simd.f32x8.max(q0, zero) * std.simd.f32x8.load_slice(o, 0u64)
+    r = std.simd.f32x8.fma(std.simd.f32x8.max(q1, zero), std.simd.f32x8.load_slice(o, 8u64), r)
+    r = std.simd.f32x8.fma(std.simd.f32x8.max(q2, zero), std.simd.f32x8.load_slice(o, 16u64), r)
+    r = std.simd.f32x8.fma(std.simd.f32x8.max(q3, zero), std.simd.f32x8.load_slice(o, 24u64), r)
+    r = std.simd.f32x8.fma(e0, std.simd.f32x8.load_slice(lin, 0u64), r)
+    r = std.simd.f32x8.fma(e1, std.simd.f32x8.load_slice(lin, 8u64), r)
+    std.f32.round(std.simd.f32x8.reduce_add(r)).to_i32()
+}
