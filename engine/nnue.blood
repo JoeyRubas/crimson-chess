@@ -58,6 +58,7 @@ pub struct CrimsonNet {
     pub out_b: Vec<i32>,         // 8 (scaled by 255*64 = 16320)
     pub tension_val_w: Vec<i16>, // 8 * 96 (direct tactical tension value, scaled by 255 -> << 6)
     pub l1_w: Vec<i8>,           // l1_out * l1_in (QW=64)
+    pub l1_packed: Vec<i8>,      // the same for 16 neurons over 256 activations, in the order `sums8` wants (empty otherwise)
     pub l1_b: Vec<i32>,          // l1_out (scaled by 16320)
     pub tension_l2_w: Vec<i16>,  // 96 * l1_out (scaled by 255 -> << 6)
     pub l2_w: Vec<i8>,           // v5 only: 32*32 (QW=64)
@@ -92,6 +93,7 @@ pub fn CrimsonNet.empty() -> CrimsonNet {
         out_b: Vec.new<i32>(),
         tension_val_w: Vec.new<i16>(),
         l1_w: Vec.new<i8>(),
+        l1_packed: Vec.new<i8>(),
         l1_b: Vec.new<i32>(),
         tension_l2_w: Vec.new<i16>(),
         l2_w: Vec.new<i8>(),
@@ -328,7 +330,8 @@ pub fn CrimsonNet.load(path: str) -> CrimsonNet needs { std.sys.Fs } {
         out_w,
         out_b,
         tension_val_w,
-        l1_w,
+        l1_w: l1_w.clone(),
+        l1_packed: if (version == 6u32 || version == 8u32) && l1_out == 16u64 && l1_in == 256u64 { packed_rows(l1_w.view_of(), 16u64, 256u64) } else { Vec.new<i8>() },
         l1_b,
         tension_l2_w,
         l2_w,
@@ -899,6 +902,14 @@ fn tbit(cond: bool, bit: u64) -> u64 {
 // Bit-for-bit identical to the 96-bit tactical tension feature set!
 @overflow(wrap)
 pub fn extract_tension_masks(b: Board, att: AttackTables) -> (u64, u64) {
+    let sets: [u64; 12] = [0u64; 12]
+    attack_summary(b, att, mut sets)
+}
+
+// The same, and the attack sets behind it: per side, squares attacked by one knight, two knights, a bishop, one rook, two
+// rooks, a queen. The attack layer builds its words from these.
+@overflow(wrap)
+pub fn attack_summary(b: Board, att: AttackTables, mut sets: [u64; 12]) -> (u64, u64) {
     let all_occ = b.occ[2]
     let wp = b.pieces[WP.to_u64()]
     let bp = b.pieces[BP.to_u64()]
@@ -922,9 +933,11 @@ pub fn extract_tension_masks(b: Board, att: AttackTables) -> (u64, u64) {
         let kh: u64 = if (p_att[c_u] & opp_kring) != 0u64 { 1u64 } else { 0u64 }
 
         let na: u64 = 0u64
+        let na2: u64 = 0u64
         let bb = b.pieces[base + PT_KNIGHT.to_u64()]
         while bb != 0u64 {
             let a = att.knight[pop_lsb(mut bb)]
+            na2 |= na & a
             na |= a
             kh += if (a & opp_kring) != 0u64 { 1u64 } else { 0u64 }
         }
@@ -936,9 +949,11 @@ pub fn extract_tension_masks(b: Board, att: AttackTables) -> (u64, u64) {
             kh += if (a & opp_kring) != 0u64 { 1u64 } else { 0u64 }
         }
         let ra: u64 = 0u64
+        let ra2: u64 = 0u64
         bb = b.pieces[base + PT_ROOK.to_u64()]
         while bb != 0u64 {
             let a = att.rook_attacks(pop_lsb(mut bb), all_occ)
+            ra2 |= ra & a
             ra |= a
             kh += if (a & opp_kring) != 0u64 { 1u64 } else { 0u64 }
         }
@@ -950,6 +965,12 @@ pub fn extract_tension_masks(b: Board, att: AttackTables) -> (u64, u64) {
             qa |= a
             kh += if (a & opp_kring) != 0u64 { 1u64 } else { 0u64 }
         }
+        sets[base] = na
+        sets[base + 1u64] = na2
+        sets[base + 2u64] = ba
+        sets[base + 3u64] = ra
+        sets[base + 4u64] = ra2
+        sets[base + 5u64] = qa
         n_att[c_u] = na
         b_att[c_u] = ba
         let ma = na | ba
@@ -1413,6 +1434,7 @@ pub fn nnue_evaluate(
     b: Board,
     att: AttackTables,
     tm: (u64, u64),
+    sets: [u64; 12],
     flags: InsightFlags,
     online_w: [f32],
     mut z2_out: [f32],
@@ -1582,10 +1604,12 @@ pub fn nnue_evaluate(
     // 3b. CrimsonNet v2/v4/v6/v7/v8/v9 Main-search Auxiliary L2 (16 neurons): spatial (+ Dual-Persp NTM in v9!) + Tension
     let is_v9 = net.version == 9u32
     let l1_deep = if is_v9 { half * 2u64 } else if net.version == 7u32 { 256u64 } else { half }
+    let packed = !net.l1_packed.is_empty()
+    let act: [u8; 512] = [0u8; 512]
     let act_stm: [i8; 512] = [0i8; 512]
     let vzero = std.simd.i16x16.splat(0i16)
     let v255 = std.simd.i16x16.splat(255i16)
-    let stm_span = if is_v9 { half } else { l1_deep }
+    let stm_span = if packed { 0u64 } else if is_v9 { half } else { l1_deep }
     let idx: u64 = 0u64
     while idx < stm_span {
         let vs = std.simd.i16x16.min(std.simd.i16x16.max(std.simd.i16x16.load_slice(stm, idx), vzero), v255)
@@ -1604,7 +1628,18 @@ pub fn nnue_evaluate(
     }
 
     let z2_pre: [i32; 16] = [0i32; 16]
-    l1_matvec_16_deep(act_stm, net.l1_w.view_of(), net.l1_b.view_of(), l1_deep, mut z2_pre)
+    if packed {
+        pack256(mut act, 0u64, stm[0u64..256u64])
+        let lw = net.l1_packed.view_of()
+        let s0 = sums8(act, lw[0u64..2048u64], 8u64)
+        let s1 = sums8(act, lw[2048u64..4096u64], 8u64)
+        for j in 0..8u64 {
+            z2_pre[j] = (net.l1_b[j] >> 1i32) + s0[j]
+            z2_pre[j + 8u64] = (net.l1_b[j + 8u64] >> 1i32) + s1[j]
+        }
+    } else {
+        l1_matvec_16_deep(act_stm, net.l1_w.view_of(), net.l1_b.view_of(), l1_deep, mut z2_pre)
+    }
 
     if flags.use_tension && ((t_m0 | t_m1) != 0u64) {
         let tw = net.tension_l2_w.view_of()
@@ -1645,7 +1680,8 @@ pub fn nnue_evaluate(
     if net.grid.loaded {
         let off = raw_cp + deep_cp - near
         if gap_top == 0i32 || (off <= gap_top && -off <= gap_top) {
-            deep_cp += grid_evaluate(net.grid, b, att, stm, ntm, z2, out_bucket)
+            pack256(mut act, 256u64, ntm[0u64..256u64])
+            deep_cp += grid_evaluate(net.grid, b, att, sets, act, z2, out_bucket)
             asked = true
         }
     }
@@ -1830,6 +1866,7 @@ test "incremental accumulator matches full refresh bit-for-bit" {
         out_b: Vec.filled<i32>(NN_OUT_BUCKETS, 0i32),
         tension_val_w: Vec.filled<i16>(NN_OUT_BUCKETS * NN_TENSION_IN, 0i16),
         l1_w: Vec.filled<i8>(NN_L2 * NN_L1_DEEP, 0i8),
+        l1_packed: Vec.new<i8>(),
         l1_b: Vec.filled<i32>(NN_L2, 0i32),
         tension_l2_w: Vec.filled<i16>(NN_TENSION_IN * NN_L2, 0i16),
         l2_w: Vec.new<i8>(),

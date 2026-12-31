@@ -108,6 +108,7 @@ pub struct SearchWorker {
     pub hot: bool,                      // some rule wants the temperature at every node; otherwise only the null move asks
     pub ten_key: u64,                   // whose attack summary the next field holds
     pub ten: (u64, u64),
+    pub sets: [u64; 12],                // the attack sets of the position evaluated last
     pub cut_cnt: [i32; 144],            // how many nodes at this ply have failed high under the current grandparent
     pub low_hist: Vec<i16>,             // first four plies * from * to, forgotten after every search
 
@@ -191,6 +192,7 @@ pub fn SearchWorker.new(thread_id: u64, flags: InsightFlags) -> SearchWorker {
         hot: false,
         ten_key: 0u64,
         ten: (0u64, 0u64),
+        sets: [0u64; 12],
         cut_cnt: [0i32; 144],
         low_hist: Vec.filled<i16>(16384u64, 0i16),
         killers: [MOVE_NONE; 264],
@@ -252,7 +254,7 @@ pub fn eval_pos(mut w: SearchWorker, b: Board, ply: u64, att: AttackTables, net:
         let a_off = ply * NN_MAX_FT_OUT
         let z_off = ply * NN_MAX_LATENT
         let o_off = b.side.to_u64() * NN_MAX_LATENT
-        let tm = extract_tension_masks(b, att)
+        let tm = attack_summary(b, att, mut w.sets)
         w.ten_key = b.hash
         w.ten = tm
         nnue_evaluate(
@@ -262,6 +264,7 @@ pub fn eval_pos(mut w: SearchWorker, b: Board, ply: u64, att: AttackTables, net:
             b,
             att,
             tm,
+            w.sets,
             w.flags,
             w.online_w.view_of()[o_off..(o_off + NN_MAX_LATENT)],
             mut w.latent_stack.slice_mut(z_off, z_off + NN_MAX_LATENT),

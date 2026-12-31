@@ -49,15 +49,8 @@ pub fn GridNet.read(d: [u8], start: u64) -> GridNet {
     g.own = read_bytes(d, mut pos, 512u64 * GR_D, 512u64 * GR_D)
     g.opp = read_bytes(d, mut pos, 512u64 * GR_D, 512u64 * GR_D)
     g.v = read_bytes(d, mut pos, 13u64 * 64u64 * GR_D, 65536u64)
-    g.a = Vec.filled<i8>(GR_H * 512u64, 0i8)
-    for r in 0..GR_H {
-        for i in 0..512u64 {
-            let k = i % 32u64
-            let lane = if k < 16u64 { k * 2u64 } else { (k - 16u64) * 2u64 + 1u64 }     // the order the activations are packed in
-            g.a[(r / 8u64) * 4096u64 + (i / 32u64) * 256u64 + (r % 8u64) * 32u64 + lane] = d[pos + r * 512u64 + i].to_i8()
-        }
-    }
-    pos += GR_H * 512u64
+    let a = read_bytes(d, mut pos, GR_H * 512u64, GR_H * 512u64)
+    g.a = packed_rows(a.view_of(), GR_H, 512u64)
     g.c = read_f32s(d, mut pos, GR_H * 32u64)
     g.cb = read_f32s(d, mut pos, 8u64 * GR_H)
     g.o = read_f32s(d, mut pos, 8u64 * GR_H)
@@ -74,44 +67,18 @@ fn swap8(mut m: [u64; 8], i: u64, j: u64, k: u64, mask: u64) {
     m[i] = m[i] ^ (t << k)
 }
 
-// Low eight bits of the words of one side: result[rank], byte = file. The ninth bit (king) is returned separately.
+// The words of one side without their ninth bit (the king): result[rank], byte = file.
 @inline(always)
 @overflow(wrap)
-fn words_of(b: Board, att: AttackTables, side: u64) -> ([u64; 8], u64) {
-    let occ = b.occ[2]
+fn words_of(b: Board, sets: [u64; 12], side: u64) -> [u64; 8] {
     let base = side * 6u64
     let p = b.pieces[base]
     let w = p & 0xfefefefefefefefeu64
     let e = p & 0x7f7f7f7f7f7f7f7fu64
     let l = if side == 0u64 { w << 7u64 } else { w >> 9u64 }
     let r = if side == 0u64 { e << 9u64 } else { e >> 7u64 }
-    let n1: u64 = 0u64
-    let n2: u64 = 0u64
-    let bb = b.pieces[base + 1u64]
-    while bb != 0u64 {
-        let a = att.knight[pop_lsb(mut bb)]
-        n2 |= n1 & a
-        n1 |= a
-    }
-    let b1: u64 = 0u64
-    bb = b.pieces[base + 2u64]
-    while bb != 0u64 { b1 |= att.bishop_attacks(pop_lsb(mut bb), occ) }
-    let r1: u64 = 0u64
-    let r2: u64 = 0u64
-    bb = b.pieces[base + 3u64]
-    while bb != 0u64 {
-        let a = att.rook_attacks(pop_lsb(mut bb), occ)
-        r2 |= r1 & a
-        r1 |= a
-    }
-    let q1: u64 = 0u64
-    bb = b.pieces[base + 4u64]
-    while bb != 0u64 {
-        let q = pop_lsb(mut bb)
-        q1 |= att.rook_attacks(q, occ) | att.bishop_attacks(q, occ)
-    }
     // Eight boards, one per bit, become eight ranks of bytes: swap bytes between boards, then bits within each rank.
-    let m: [u64; 8] = [l | r, l & r, n1, n2, b1, r1, r2, q1]
+    let m: [u64; 8] = [l | r, l & r, sets[base], sets[base + 1u64], sets[base + 2u64], sets[base + 3u64], sets[base + 4u64], sets[base + 5u64]]
     for i in 0..4u64 { swap8(mut m, i, i + 4u64, 32u64, 0x00000000ffffffffu64) }
     for i in 0..2u64 {
         swap8(mut m, i, i + 2u64, 16u64, 0x0000ffff0000ffffu64)
@@ -127,7 +94,7 @@ fn words_of(b: Board, att: AttackTables, side: u64) -> ([u64; 8], u64) {
         t = (x ^ (x >> 28u64)) & 0x00000000f0f0f0f0u64
         m[i] = x ^ t ^ (t << 28u64)
     }
-    (m, att.king[b.king_sq[side].to_u64()])
+    m
 }
 
 @inline(always)
@@ -136,10 +103,10 @@ fn heard(own: [i8], opp: [i8], i: u64, j: u64) -> simd<i8, 32> {
     std.simd.i8x32.max(std.simd.i8x32.sat_add(std.simd.i8x32.load_slice(own, i), std.simd.i8x32.load_slice(opp, j)), std.simd.i8x32.splat(0i8))
 }
 
-// Eight neurons over the 512 activations.
+// Eight neurons over the first `blocks` * 32 activations. Weights: block, neuron, activation.
 @inline(always)
 @overflow(wrap)
-fn neurons8(act: [u8; 512], w: [i8]) -> simd<f32, 8> {
+pub fn sums8(act: [u8; 512], w: [i8], blocks: u64) -> [i32; 8] {
     let z = std.simd.i32x8.splat(0i32)
     let a0 = z
     let a1 = z
@@ -150,7 +117,7 @@ fn neurons8(act: [u8; 512], w: [i8]) -> simd<f32, 8> {
     let a6 = z
     let a7 = z
     let k: u64 = 0u64
-    while k < 16u64 {
+    while k < blocks {
         let x = std.simd.i8x32.load(act, k * 32u64)
         let ww = w[(k * 256u64)..(k * 256u64 + 256u64)]
         a0 = std.simd.i8x32.sdot(a0, x, std.simd.i8x32.load_slice(ww, 0u64))
@@ -163,16 +130,36 @@ fn neurons8(act: [u8; 512], w: [i8]) -> simd<f32, 8> {
         a7 = std.simd.i8x32.sdot(a7, x, std.simd.i8x32.load_slice(ww, 224u64))
         k += 1u64
     }
-    let s: [i32; 8] = [
+    [
         std.simd.i32x8.reduce_add(a0), std.simd.i32x8.reduce_add(a1), std.simd.i32x8.reduce_add(a2), std.simd.i32x8.reduce_add(a3),
         std.simd.i32x8.reduce_add(a4), std.simd.i32x8.reduce_add(a5), std.simd.i32x8.reduce_add(a6), std.simd.i32x8.reduce_add(a7),
     ]
-    std.simd.i32x8.to_f32(std.simd.i32x8.load_slice(s, 0u64)) * std.simd.f32x8.splat(1.0f32 / 8160.0f32)
 }
 
 @inline(always)
 @overflow(wrap)
-fn pack256(mut act: [u8; 512], at: u64, acc: [i16]) {
+fn neurons8(act: [u8; 512], w: [i8]) -> simd<f32, 8> {
+    let s = sums8(act, w, 16u64)
+    std.simd.i32x8.to_f32(std.simd.i32x8.load_slice(s, 0u64)) * std.simd.f32x8.splat(1.0f32 / 8160.0f32)
+}
+
+// Weights in the order `sums8` wants them, from rows of n activations each. pack256 interleaves the two halves of a block.
+@overflow(wrap)
+pub fn packed_rows(d: [i8], rows: u64, n: u64) -> Vec<i8> {
+    let out = Vec.filled<i8>(rows * n, 0i8)
+    for r in 0..rows {
+        for i in 0..n {
+            let k = i % 32u64
+            let lane = if k < 16u64 { k * 2u64 } else { (k - 16u64) * 2u64 + 1u64 }
+            out[(r / 8u64) * 8u64 * n + (i / 32u64) * 256u64 + (r % 8u64) * 32u64 + lane] = d[r * n + i]
+        }
+    }
+    out
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn pack256(mut act: [u8; 512], at: u64, acc: [i16]) {
     let one = std.simd.i16x16.splat(1i16)
     let i: u64 = 0u64
     while i < 256u64 {
@@ -183,19 +170,19 @@ fn pack256(mut act: [u8; 512], at: u64, acc: [i16]) {
     }
 }
 
-// The correction in centipawns for the side to move. stm, ntm: the accumulators; z: the 16 hidden units (0..127).
+// The correction in centipawns for the side to move. sets: from attack_summary; act: both sides' activations, packed;
+// z: the 16 hidden units (0..127).
 @inline(never)
 @overflow(wrap)
-pub fn grid_evaluate(g: GridNet, b: Board, att: AttackTables, stm: [i16], ntm: [i16], z: [i32; 16], bucket: u64) -> i32 {
-    let act: [u8; 512] = [0u8; 512]
-    pack256(mut act, 0u64, stm[0u64..256u64])
-    pack256(mut act, 256u64, ntm[0u64..256u64])
+pub fn grid_evaluate(g: GridNet, b: Board, att: AttackTables, sets: [u64; 12], act: [u8; 512], z: [i32; 16], bucket: u64) -> i32 {
     let own = g.own.view_of()[0u64..32768u64]
     let opp = g.opp.view_of()[0u64..32768u64]
     let v = g.v.view_of()[0u64..65536u64]
     let us = b.side.to_u64()
-    let mine = words_of(b, att, us)
-    let hers = words_of(b, att, us ^ 1u64)
+    let mine = words_of(b, sets, us)
+    let hers = words_of(b, sets, us ^ 1u64)
+    let my_king = att.king[b.king_sq[us].to_u64()]
+    let her_king = att.king[b.king_sq[us ^ 1u64].to_u64()]
 
     // The mover's board: black is turned around, and a king on the right half is mirrored to the left.
     let flip = if us == 0u64 { 0u64 } else { 56u64 }
@@ -216,10 +203,10 @@ pub fn grid_evaluate(g: GridNet, b: Board, att: AttackTables, stm: [i16], ntm: [
     let q3 = zi
     let s: u64 = 0u64
     while s < 64u64 {
-        let m = mine.0[s >> 3u64] >> ((s & 4u64) * 8u64)
-        let h = hers.0[s >> 3u64] >> ((s & 4u64) * 8u64)
-        let mk = mine.1 >> s
-        let hk = hers.1 >> s
+        let m = mine[s >> 3u64] >> ((s & 4u64) * 8u64)
+        let h = hers[s >> 3u64] >> ((s & 4u64) * 8u64)
+        let mk = my_king >> s
+        let hk = her_king >> s
         let i0 = ((((m >> 0u64) & 255u64) | (((mk >> 0u64) & 1u64) << 8u64)) * 64u64) & 32704u64
         let j0 = ((((h >> 0u64) & 255u64) | (((hk >> 0u64) & 1u64) << 8u64)) * 64u64) & 32704u64
         let r0 = (who[b.mailbox[s + 0u64].to_u64() & 15u64] + (((s + 0u64) ^ turn) & 63u64) * 64u64) & 65472u64
