@@ -153,6 +153,18 @@ def evaluate(model, dec, raw, td, idx, bs=8192):
     return (tot / n).tolist()
 
 
+@torch.no_grad()
+def leaf_mse(model, dec, truth, bs=8192):
+    t = n = 0.0
+    for i in range(0, len(truth) - bs + 1, bs):
+        tok, ten, cp, *_ = dec(truth[i:i + bs])
+        with torch.autocast("cuda", torch.bfloat16):
+            v, _ = model(tok, ten)
+        t += ((torch.sigmoid(v[:, 0].float()) - torch.sigmoid(cp / K)) ** 2).sum().item()
+        n += bs
+    return t / n
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", nargs="+", required=True)
@@ -167,6 +179,9 @@ def main():
     ap.add_argument("--lam", type=float, default=0.95)
     ap.add_argument("--val", type=int, default=120000)
     ap.add_argument("--resume", default="")
+    ap.add_argument("--leaf", nargs="*", default=[], help="search-tree positions with real search scores (score loss only)")
+    ap.add_argument("--leaf-frac", type=float, default=0.5)
+    ap.add_argument("--truth", default="", help="leaf records with deep-search scores, for validation only")
     a = ap.parse_args()
     torch.manual_seed(7)
     torch.set_float32_matmul_precision("high")
@@ -183,6 +198,12 @@ def main():
     tr, va = torch.from_numpy(np.nonzero(~m)[0]).to(dev), torch.from_numpy(np.nonzero(m)[0]).to(dev)
     raw, td = torch.from_numpy(raw_np).to(dev), torch.from_numpy(td_np).to(dev)
     print(f"train {len(tr):,}  val {len(va):,} (whole unseen games)", flush=True)
+    rd = lambda pats: torch.from_numpy(np.concatenate([(lambda x: x[: len(x) // REC * REC].reshape(-1, REC))(np.fromfile(f, dtype=np.uint8))
+                                                       for p in pats for f in sorted(glob.glob(p)) if not f.endswith(".lab")])).to(dev)
+    leaf = rd(a.leaf) if a.leaf else None
+    truth = rd([a.truth]) if a.truth else None
+    if leaf is not None:
+        print(f"leaves {len(leaf):,}", flush=True)
     model = Teacher(a.d, max(4, a.d // 32), a.layers, a.ff).to(dev)
     if a.resume:
         model.load_state_dict(torch.load(a.resume, map_location=dev, weights_only=False)["ema"])
@@ -207,12 +228,19 @@ def main():
             g["lr"] = lr
         if perm is None or pos + a.bs > len(perm):
             perm, pos, epoch = tr[torch.randperm(len(tr), device=dev)], 0, epoch + 1
-        j = perm[pos:pos + a.bs]; pos += a.bs
-        tok, ten, cp, z, pol, q = dec(raw[j])
+        nl = int(a.bs * a.leaf_frac) if leaf is not None else 0
+        ng_ = a.bs - nl
+        j = perm[pos:pos + ng_]; pos += ng_
+        rec = raw[j]
+        if nl:
+            rec = torch.cat([rec, leaf[torch.randint(0, len(leaf), (nl,), device=dev)]])
+        tok, ten, cp, z, pol, q = dec(rec)
         with torch.autocast("cuda", torch.bfloat16):
             v, p = net(tok, ten)
-        ls, lt, lz, lp = losses(v, p, cp, td[j], z, pol, q)
+        ls, lt, lz, lp = losses(v[:ng_], p[:ng_], cp[:ng_], td[j], z[:ng_], pol[:ng_], q[:ng_])
         loss = ls + lt + 0.4 * lz + 0.25 * lp
+        if nl:
+            loss = loss + 1.5 * F.binary_cross_entropy_with_logits(v[ng_:, 0].float(), torch.sigmoid(cp[ng_:] / K))
         opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -229,6 +257,8 @@ def main():
             model.load_state_dict(ema)
             e = evaluate(net, dec, raw, td, va)
             model.load_state_dict(bak)
+            if truth is not None:
+                print("  leaf-truth mse %.5f" % leaf_mse(net, dec, truth), flush=True)
             print(f"step {step} ep {epoch} {el/60:.1f}m {step*a.bs/el/1000:.1f}k pos/s lr {lr:.5f} | train s {r[0]:.4f} td {r[1]:.4f} z {r[2]:.4f} pol {r[3]:.3f} | "
                   f"VAL blend {e[0]:.5f} td-as-blend {e[1]:.5f} score_mse {e[2]:.5f} td_mse {e[3]:.5f} z_mse {e[4]:.5f} pol {e[5]:.3f} top1 {e[6]:.3f}", flush=True)
             run.zero_(); last_step = step; last_eval = time.time()
