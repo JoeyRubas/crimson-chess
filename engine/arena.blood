@@ -368,7 +368,7 @@ pub fn run_mine(
                         std.sys.Fs.write_all(lfd, wb.leaf_buf.view_of())?
                         wb.leaf_buf.clear()
                     }
-                    if tid == 0u64 && (n % 20u64) == 0u64 {
+                    if (tid == 0u64 && (n % 20u64) == 0u64) || k + 1u64 == pairs {
                         let out = std.bytes.Bytes.with_capacity(4096u64)
                         let secs = (std.perf.now_ns() - t0) / 1000000000u64
                         let sm = samples.load(std.sync.Ordering.Relaxed)

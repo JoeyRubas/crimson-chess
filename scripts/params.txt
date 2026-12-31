@@ -69,7 +69,7 @@ evd_off             40     0   120    6     # being on move is worth something: 
 x_chkext             0     0     1    0     # extend every node in check by one ply
 x_evlmp              0     0     1    0     # let late-move pruning drop check evasions
 x_pvprune            1     0     1    0     # allow move-loop pruning in PV nodes
-x_evd                1     0     1    0
+x_evd 0 0 1 0
 x_ttev               1     0     1    0     # reuse the hash table's static eval instead of asking the net again
 x_corr               1     0     1    0
 x_caplmr             1     0     1    0     # reduce winning captures outside tt_pv
