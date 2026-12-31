@@ -61,32 +61,88 @@ class Features:
         return (rec[:, 34] >> 2) & 3
 
 
-class Skeleton(torch.nn.Module):
-    """The slow half of the network (Born-Oppenheimer): it sees nothing but the pawns, and writes a correction to the output
-    layer of the fast half. During a search the pawns hardly ever change, so the engine computes this once per pawn
-    structure, keeps the resulting 768 weights, and pays nothing for them at each evaluation."""
-    def __init__(self, emb=64, hid=128, loops=1, n_out=768):
-        super().__init__()
-        self.e = torch.nn.Embedding(2 * 128 + 1, emb, padding_idx=256)       # (whose frame, whose pawn, square)
-        self.b = torch.nn.Parameter(torch.zeros(2 * emb))
-        self.up = torch.nn.Linear(2 * emb, hid)
-        self.mix = torch.nn.Linear(hid, hid)
-        self.out = torch.nn.Linear(hid, n_out + 1)
-        self.loops = loops
-        torch.nn.init.normal_(self.e.weight, 0, 0.1)
-        torch.nn.init.zeros_(self.out.weight); torch.nn.init.zeros_(self.out.bias)
+class Attacks:
+    """Who attacks each square: how many pieces of every type reach it, from the mover's side of the board. Sliding attacks are
+    filled in parallel on 64-bit boards, so a batch of 16,000 positions takes about a millisecond."""
+    A, H = 0x0101010101010101, 0x8080808080808080
+    def __init__(self, dev):
+        f = lambda *files: sum(self.A << k for k in range(8) if k not in files)
+        i64 = lambda x: x - (1 << 64) if x >= 1 << 63 else x
+        self.no = {k: i64(f(*v)) for k, v in dict(a=(0,), h=(7,), ab=(0, 1), gh=(6, 7), none=()).items()}
+        self.lo = {k: (1 << (64 - k)) - 1 for k in (1, 6, 7, 8, 9, 10, 14, 15, 16, 17, 18, 28, 32, 36, 2, 4)}
+        self.w = torch.tensor([i64(1 << k) for k in range(64)], device=dev)
+        self.sh = torch.arange(8, device=dev, dtype=torch.uint8)
 
-    def forward(self, us, them, pad):
-        def frame(x, k):
-            f = x % 768
-            pc = f // 64
-            idx = torch.where(x >= pad, 256, torch.where(pc == 0, k * 128 + f % 64, torch.where(pc == 6, k * 128 + 64 + f % 64, 256)))
-            return F.embedding_bag(idx, self.e.weight, mode="sum", padding_idx=256)
-        h = torch.cat([frame(us, 0), frame(them, 1)], 1) + self.b
-        h = torch.relu(self.up(torch.relu(h)))
-        for _ in range(self.loops):
-            h = h + torch.relu(self.mix(h))
-        return self.out(h)
+    def shift(self, x, k):
+        return x << k if k > 0 else (x >> -k) & self.lo[-k]
+
+    def ray(self, g, free, k, edge):
+        """Squares reached by sliding from g along one direction, up to and including the first piece."""
+        p = free & edge
+        g = g | (p & self.shift(g, k)); p = p & self.shift(p, k)
+        g = g | (p & self.shift(g, 2 * k)); p = p & self.shift(p, 2 * k)
+        g = g | (p & self.shift(g, 4 * k))
+        return self.shift(g, k) & edge
+
+    def __call__(self, us, pad):
+        """us: the mover's feature indices. Returns the piece on every square (0 = none) and 12 x 64 attack counts."""
+        B, no = us.shape[0], self.no
+        live = us < pad
+        sq, pc = torch.where(live, us % 64, 64), torch.where(live, (us % 768) // 64 + 1, 0)
+        tok = torch.zeros(B, 65, dtype=torch.long, device=us.device).scatter_(1, sq, pc)[:, :64]
+        bb = ((tok.unsqueeze(1) == torch.arange(1, 13, device=us.device).view(1, 12, 1)) * self.w).sum(-1)
+        free = ~bb.sum(1, keepdim=True)
+        cnt = torch.zeros(B, 12, 64, device=us.device, dtype=torch.uint8)
+        def put(types, x):
+            cnt[:, types] += ((x.contiguous().view(torch.uint8).view(B, len(types), 8, 1) >> self.sh) & 1).flatten(2)
+        dg, st = [2, 4, 8, 10], [3, 4, 9, 10]
+        for k, e in ((9, "a"), (7, "h"), (-7, "a"), (-9, "h")):
+            put(dg, self.ray(bb[:, dg], free, k, no[e]))
+        for k, e in ((8, "none"), (-8, "none"), (1, "a"), (-1, "h")):
+            put(st, self.ray(bb[:, st], free, k, no[e]))
+        for k, e in ((17, "a"), (15, "h"), (10, "ab"), (6, "gh"), (-17, "h"), (-15, "a"), (-10, "gh"), (-6, "ab")):
+            put([1, 7], self.shift(bb[:, [1, 7]], k) & no[e])
+        for k, e in ((8, "none"), (-8, "none"), (1, "a"), (-1, "h"), (9, "a"), (7, "h"), (-7, "a"), (-9, "h")):
+            put([5, 11], self.shift(bb[:, [5, 11]], k) & no[e])
+        for k, e in ((9, "a"), (7, "h")):
+            put([0], self.shift(bb[:, [0]], k) & no[e])
+        for k, e in ((-7, "a"), (-9, "h")):
+            put([6], self.shift(bb[:, [6]], k) & no[e])
+        return tok, cnt
+
+
+def fake(x, q):
+    """Round to the engine's byte grid on the way forward, pass the gradient straight through."""
+    return x + ((x * q).round() / q - x).detach()
+
+
+class Grid(torch.nn.Module):
+    """One round of message passing over the attack graph. Every attacker sends its square a small vector that depends only on
+    what kind of piece it is; the square adds them up and clips the sum, so "attacked twice, defended once" is something it can
+    represent; the result is weighed by whatever stands there, and the 64 squares are added into a few numbers. A small hidden
+    layer then reads those numbers together with the network's own activations."""
+    UQ, VQ, TOP = 32.0, 64.0, 127 / 32
+    def __init__(self, d=64, g=4, hid=32, acts=512):
+        super().__init__()
+        self.u = torch.nn.Parameter(torch.randn(12, d) * 0.3)
+        self.b = torch.nn.Parameter(torch.zeros(d))
+        self.v = torch.nn.Parameter(torch.randn(13, 64, d) * 0.05)
+        self.g, self.n = g, d // g
+        self.a = torch.nn.Parameter(torch.randn(hid, acts) * 0.02)
+        self.c = torch.nn.Linear(self.n + 16, hid)
+        self.cb = torch.nn.Parameter(torch.zeros(8, hid))
+        self.o = torch.nn.Parameter(torch.zeros(8, hid))
+        self.lin = torch.nn.Parameter(torch.zeros(8, self.n))
+        self.register_buffer("sq", torch.arange(64))
+
+    def limit(self):
+        self.u.clamp_(-3.9, 3.9); self.b.clamp_(-3.9, 3.9); self.v.clamp_(-1.98, 1.98); self.a.clamp_(-1.98, 1.98)
+
+    def forward(self, tok, cnt, own, their, z, bkt):
+        f = (cnt.transpose(1, 2).to(self.u.dtype) @ fake(self.u, self.UQ) + fake(self.b, self.UQ)).clamp(0.0, self.TOP)
+        h = (f * fake(self.v, self.VQ)[tok, self.sq]).sum(1).view(len(tok), self.n, self.g).sum(-1)
+        y = torch.relu(self.c(torch.cat([h, z], 1)) + torch.cat([own, their], 1) @ self.a.t() + self.cb[bkt])
+        return (h * self.lin[bkt]).sum(1) + (y * self.o[bkt]).sum(1)
 
 
 def forward(m, us, them, ten, bkt):
@@ -99,11 +155,11 @@ def forward(m, us, them, ten, bkt):
     act = torch.cat([a[:, :h] ** 2, b[:, :h] ** 2, a[:, h:] * b[:, h:]], 1)
     ow, tw = m.out_shared + m.out_delta, m.ten_val_shared + m.ten_val_delta
     wide = (act * ow[bkt]).sum(1) + m.out_b[bkt] + (ten * tw[bkt]).sum(1)
-    if m.slow is not None:
-        g = m.slow(us, them, m.ft_in)
-        wide = wide + (act * g[:, :-1]).sum(1) + g[:, -1]
     z = (F.linear(a[:, :h], m.l1_w, m.l1_b) + ten @ m.tension_l2_w).clamp(0.0, 1.0)
-    return wide, wide + (z * (m.deep_val_shared + m.deep_val_delta)[bkt]).sum(1)
+    main = wide + (z * (m.deep_val_shared + m.deep_val_delta)[bkt]).sum(1)
+    if m.grid is None:
+        return wide, main, main
+    return wide, main, main + m.grid(*m.attacks(us, m.ft_in), a[:, :h], b[:, :h], z, bkt)
 
 
 @torch.no_grad()
@@ -170,8 +226,9 @@ def main():
     ap.add_argument("--delta-wd", type=float, default=0.2)
     ap.add_argument("--resume", default="")
     ap.add_argument("--seed", type=int, default=1)
-    ap.add_argument("--slow", default="", help="emb,hid,loops of the pawn-skeleton network that writes the output layer (empty: none)")
-    ap.add_argument("--slow-lr", type=float, default=2.0)
+    ap.add_argument("--grid", default="", help="channels,group,neurons of the per-square attack layer (empty: none)")
+    ap.add_argument("--grid-lr", type=float, default=2.0)
+    ap.add_argument("--heads", default="0.3,0.2,0.5", help="loss weights: quiescence output, hidden-layer output, attack-layer output")
     a = ap.parse_args()
     torch.manual_seed(a.seed)
     dev = torch.device("cuda" if torch.cuda.is_available() else "mps")
@@ -203,25 +260,26 @@ def main():
     vt = torch.from_numpy(np.concatenate([r for _, r in read(sorted(glob.glob(a.truth)))])).to(dev) if a.truth else None
 
     m = CrimsonNetV6(ft_buckets=16, ft_out=512, pol_r4=True).to(dev)
-    m.slow = None
+    m.grid = None
     if a.resume.endswith(".cnn"):
         load_cnn(m, a.resume)
     sd = torch.load(a.resume, map_location=dev, weights_only=True) if a.resume.endswith(".pt") else None
-    if a.slow:
-        m.slow = Skeleton(*map(int, a.slow.split(","))).to(dev)
+    if a.grid:
+        m.grid, m.attacks = Grid(*map(int, a.grid.split(","))).to(dev), Attacks(dev)
     if sd is not None:
         print("  resumed:", m.load_state_dict(sd, strict=False), flush=True)
     delta = [m.ft_delta.weight, m.out_delta, m.ten_val_delta, m.deep_val_delta]
     ids = {id(p) for p in delta}
-    slow = list(m.slow.parameters()) if m.slow is not None else []
-    ids |= {id(p) for p in slow}
+    grid = list(m.grid.parameters()) if m.grid is not None else []
+    ids |= {id(p) for p in grid}
     dead = {id(p) for n, p in m.named_parameters() if n.startswith(("vol", "pol"))}
     base = [p for p in m.parameters() if id(p) not in ids and id(p) not in dead]
     opt = torch.optim.AdamW([{"params": base, "weight_decay": 0.01, "mult": 1.0}, {"params": delta, "weight_decay": a.delta_wd, "mult": a.delta_lr}]
-                            + ([{"params": slow, "weight_decay": 0.01, "mult": a.slow_lr}] if slow else []),
+                            + ([{"params": grid, "weight_decay": 0.01, "mult": a.grid_lr}] if grid else []),
                             lr=a.lr, betas=(0.9, 0.999), fused=True)
     scale = EVAL_SCALE / K
     steps = int(a.samples * 1e6 / a.bs)
+    heads = [float(x) for x in a.heads.split(",")]
     ema = None
     kinds = [k for k, _, _ in src]
     share = {"leaves": a.leaf_frac if "leaves" in kinds else 0.0, "raw": a.raw_frac if "raw" in kinds else 0.0,
@@ -253,19 +311,19 @@ def main():
         for raw, kind in ((vg, "g"), (vt, "t")):
             if raw is None:
                 continue
-            w, mn, cp, z, q = [torch.cat(x) for x in zip(*[(lambda f: (*forward(m, *f[:4]), f[4], f[5], f[6]))(dec(raw[i:i + 16384])) for i in range(0, len(raw), 16384)])]
+            w, mid, mn, cp, z, q = [torch.cat(x) for x in zip(*[(lambda f: (*forward(m, *f[:4]), f[4], f[5], f[6]))(dec(raw[i:i + 16384])) for i in range(0, len(raw), 16384)])]
             if kind == "g":
                 t = 0.55 * torch.sigmoid(cp / K) + 0.45 * z
                 ww = 0.25 + 0.75 * q
                 k = q > 0.5
-                out.append("games %.5f/%.5f" % tuple((((torch.sigmoid(x * scale) - t) ** 2) * ww).mean().item() for x in (mn, w))
+                out.append("games %.5f/%.5f/%.5f" % tuple((((torch.sigmoid(x * scale) - t) ** 2) * ww).mean().item() for x in (mn, mid, w))
                            + " calm-bias %+.0f" % (mn * 400 - cp)[k].median().item())
             else:
                 k = q > 0.5
-                w, mn, cp = w[k], mn[k], cp[k]
+                w, mid, mn, cp = w[k], mid[k], mn[k], cp[k]
                 t = torch.sigmoid(cp / K)
                 e = lambda x: ((torch.sigmoid(x * scale) - t) ** 2).mean().item()
-                out.append("calm leaves %.5f/%.5f bias %+.0f/%+.0f" % (e(mn), e(w), (mn * 400 - cp).median().item(), (w * 400 - cp).median().item()))
+                out.append("calm leaves %.5f/%.5f/%.5f bias %+.0f/%+.0f" % (e(mn), e(mid), e(w), (mn * 400 - cp).median().item(), (w * 400 - cp).median().item()))
         return " | ".join(out)
 
     print(f"{steps} steps of {a.bs}; " + ", ".join(f"{k}: {len(r):,}{' +teacher' if l is not None else ''}" for k, r, l in src), flush=True)
@@ -291,18 +349,21 @@ def main():
             ws.append(a.noisy_w + (1 - a.noisy_w) * q if kind == "games" else torch.ones_like(q))
         f = [torch.cat(x) for x in zip(*fs)]
         t, w, bd = torch.cat(ts), torch.cat(ws), torch.cat(bs)
-        wide, main_v = forward(m, *f)
+        wide, mid, top = forward(m, *f)
         loss = 0.0
-        for v, c in ((main_v, 0.5), (wide, 0.5)):
+        for v, c in (((wide, heads[0]), (mid, heads[1]), (top, heads[2])) if m.grid is not None else ((mid, 0.5), (wide, 0.5))):
             l = v * scale
             p = torch.sigmoid(l)
             live = ~(((bd == 2) & (p >= t)) | ((bd == 1) & (p <= t)))     # a bound the network already respects teaches nothing
             loss = loss + c * ((0.18 * F.binary_cross_entropy_with_logits(l, t, reduction="none") + 0.5 * (p - t) ** 2) * w * live).mean()
         opt.zero_grad(set_to_none=True)
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(base + delta + slow, 2.0)
+        torch.nn.utils.clip_grad_norm_(base + delta + grid, 2.0)
         opt.step()
         m.clamp_weights_()
+        if m.grid is not None:                                  # both tables are bytes in the engine
+            with torch.no_grad():
+                m.grid.limit()
         run += loss.detach()
         if step >= steps * 0.6:
             with torch.no_grad():
