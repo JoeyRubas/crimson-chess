@@ -21,6 +21,50 @@ fn write_line(s: str) needs { std.sys.Stdio } {
     let _ = std.sys.Stdio.write_out(out.view_of()) catch { _ => () }
 }
 
+struct Heard {
+    text: str,      // input that still has to be handled once the search is over
+    eof: bool,
+}
+
+// Runs beside the search and keeps listening, so that `stop`, `isready` and `quit` work while the engine is thinking.
+// Anything else ends the listening and is handed back to the main loop.
+fn listen(carry: str, stop_flag: std.sync.Atomic<bool>, endless: bool) -> Heard needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    let chunk = std.bytes.Bytes.with_capacity(4096u64)
+    buf.push_str(carry)
+    while true {
+        let n_buf = buf.len()
+        let nl = n_buf
+        for i in 0..n_buf {
+            if buf.view_of()[i] == 10u8 { nl = i; break }
+        }
+        if nl == n_buf {
+            chunk.clear()
+            let n = std.sys.Stdio.read_in(mut chunk) catch { _ => 0u64 }
+            if n == 0u64 {
+                if endless { stop_flag.store(true, std.sync.Ordering.Relaxed) }
+                return Heard { text: buf.to_str() ?? "", eof: true }
+            }
+            buf.push_bytes(chunk.view_of())
+            continue
+        }
+        let raw = buf.to_str_range(0u64, nl) ?? ""
+        let line = raw.trim()
+        if line == "isready" {
+            write_line("readyok")
+        } else if line == "stop" {
+            stop_flag.store(true, std.sync.Ordering.Relaxed)
+        } else if line == "quit" {
+            stop_flag.store(true, std.sync.Ordering.Relaxed)
+            return Heard { text: "quit\n", eof: false }
+        } else if !line.is_empty() && line != "ponderhit" {
+            return Heard { text: buf.to_str() ?? "", eof: false }
+        }
+        buf.consume(nl + 1u64)
+    }
+    Heard { text: "", eof: true }
+}
+
 const BENCH_FENS: [str; 12] = [
     "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
     "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
@@ -232,7 +276,6 @@ pub fn run_uci(default_net_path: str, att: AttackTables, z: Zobrist) needs { std
             let soft_ms: u64 = 0u64
             let hard_ms: u64 = 0u64
             if movetime > 0u64 {
-                soft_ms = movetime
                 hard_ms = if movetime > 10u64 { movetime - 10u64 } else { movetime }
             } else if !infinite && (wtime > 0u64 || btime > 0u64) {
                 let my_time = if board.side == WHITE { wtime } else { btime }
@@ -261,22 +304,18 @@ pub fn run_uci(default_net_path: str, att: AttackTables, z: Zobrist) needs { std
                 silent: false,
             }
 
-            let best_m = MOVE_NONE
-            if threads <= 1u64 {
-                let res = search_position(mut worker, mut board, limits, att, z, tt, net, stop_flag)
-                best_m = res.best_move
-            } else {
-                // Lazy SMP: helper threads search into shared lock-free TT while main thread drives time & info
-                let helper_lim = SearchLimits {
-                    max_depth,
-                    max_nodes: 0u64,
-                    soft_nodes: 0u64,
-                    soft_ms: 0u64,
-                    hard_ms,
-                    infinite: true,
-                    silent: true,
-                }
-                scope {
+            let carry = inbuf.to_str_range(0u64, inbuf.len()) ?? ""
+            inbuf.clear()
+            let eof = false
+            let helper_lim = SearchLimits { max_depth, max_nodes: 0u64, soft_nodes: 0u64, soft_ms: 0u64, hard_ms, infinite: true, silent: true }
+            scope {
+                let listener = fork { listen(carry, stop_flag, infinite) }
+                let best_m = MOVE_NONE
+                if threads <= 1u64 {
+                    let res = search_position(mut worker, mut board, limits, att, z, tt, net, stop_flag)
+                    best_m = res.best_move
+                } else {
+                    // Lazy SMP: helper threads search into shared lock-free TT while main thread drives time & info
                     let helpers = Vec.new_linear<std.tasks.Task<u32, std.tasks.NoError>>()
                     for tid in 1..threads {
                         let h = fork {
@@ -295,9 +334,13 @@ pub fn run_uci(default_net_path: str, att: AttackTables, z: Zobrist) needs { std
                         let _ = std.tasks.Task.join_ok(move h)
                     }
                 }
+                let bm_str = move_to_uci(best_m)
+                write_line("bestmove $bm_str")
+                let heard = std.tasks.Task.join_ok(move listener)
+                inbuf.push_str(heard.text)
+                eof = heard.eof
             }
-            let bm_str = move_to_uci(best_m)
-            write_line("bestmove $bm_str")
+            if eof && inbuf.is_empty() { break }
         } else if cmd == "bench" {
             let d = if tokens.len() >= 2u64 { (std.num.parse_u64(tokens[1]) ?? 10u64).to_i32() } else { 10i32 }
             run_bench(d, default_net_path, att, z)
