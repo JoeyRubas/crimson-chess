@@ -257,6 +257,14 @@ pub fn eval_pos(mut w: SearchWorker, b: Board, ply: u64, att: AttackTables, net:
         let tm = attack_summary(b, att, mut w.sets)
         w.ten_key = b.hash
         w.ten = tm
+        if net.plain && w.flags.use_tension && w.flags.use_cross_bilinear && !w.flags.use_volatility && !w.flags.use_online_adapt {
+            return evaluate_plain(
+                net,
+                w.acc.white.view_of()[a_off..(a_off + 512u64)],
+                w.acc.black.view_of()[a_off..(a_off + 512u64)],
+                b, att, tm, w.sets, need_aux, near, gap_mid, gap_top,
+            )
+        }
         nnue_evaluate(
             net,
             w.acc.white.view_of()[a_off..(a_off + net.ft_out)],

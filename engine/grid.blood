@@ -97,6 +97,32 @@ fn words_of(b: Board, sets: [u64; 12], side: u64) -> [u64; 8] {
     m
 }
 
+// The table row of all 64 squares for one side: its word, with the king as the ninth bit.
+@inline(always)
+@overflow(wrap)
+fn rows_of(m: [u64; 8], king: u64, mut out: [i16; 64]) {
+    let bytes: [u8; 64] = [0u8; 64]
+    let kings: [u8; 64] = [0u8; 64]
+    let r: u64 = 0u64
+    while r < 8u64 {
+        // Eight bits become eight bytes of 0 or 1, and the first bit lands in the first byte.
+        let k0 = (((king >> (r * 8u64)) & 255u64) * 0x0101010101010101u64) & 0x8040201008040201u64
+        let k1 = (((king >> (r * 8u64 + 8u64)) & 255u64) * 0x0101010101010101u64) & 0x8040201008040201u64
+        std.simd.u64x2.store(std.simd.u64x2.from_array([m[r], m[r + 1u64]]), mut bytes, r * 8u64)
+        std.simd.u64x2.store(std.simd.u64x2.from_array([k0, k1]), mut kings, r * 8u64)
+        r += 2u64
+    }
+    let zero = std.simd.i16x16.splat(0i16)
+    let ninth = std.simd.i16x16.splat(256i16)
+    let i: u64 = 0u64
+    while i < 64u64 {
+        let w = std.simd.i16x16.widen_u8(std.simd.u8x16.load(bytes, i))
+        let k = std.simd.i16x16.widen_u8(std.simd.u8x16.load(kings, i))
+        std.simd.i16x16.store_slice(std.simd.i16x16.select(k > zero, w | ninth, w), mut out, i)
+        i += 16u64
+    }
+}
+
 @inline(always)
 @overflow(wrap)
 fn heard(own: [i8], opp: [i8], i: u64, j: u64) -> simd<i8, 32> {
@@ -106,7 +132,7 @@ fn heard(own: [i8], opp: [i8], i: u64, j: u64) -> simd<i8, 32> {
 // Eight neurons over the first `blocks` * 32 activations. Weights: block, neuron, activation.
 @inline(always)
 @overflow(wrap)
-pub fn sums8(act: [u8; 512], w: [i8], blocks: u64) -> [i32; 8] {
+pub fn sums8(act: [u8; 512], w: [i8], blocks: u64) -> simd<i32, 8> {
     let z = std.simd.i32x8.splat(0i32)
     let a0 = z
     let a1 = z
@@ -130,17 +156,16 @@ pub fn sums8(act: [u8; 512], w: [i8], blocks: u64) -> [i32; 8] {
         a7 = std.simd.i8x32.sdot(a7, x, std.simd.i8x32.load_slice(ww, 224u64))
         k += 1u64
     }
-    [
+    std.simd.i32x8.from_array([
         std.simd.i32x8.reduce_add(a0), std.simd.i32x8.reduce_add(a1), std.simd.i32x8.reduce_add(a2), std.simd.i32x8.reduce_add(a3),
         std.simd.i32x8.reduce_add(a4), std.simd.i32x8.reduce_add(a5), std.simd.i32x8.reduce_add(a6), std.simd.i32x8.reduce_add(a7),
-    ]
+    ])
 }
 
 @inline(always)
 @overflow(wrap)
 fn neurons8(act: [u8; 512], w: [i8]) -> simd<f32, 8> {
-    let s = sums8(act, w, 16u64)
-    std.simd.i32x8.to_f32(std.simd.i32x8.load_slice(s, 0u64)) * std.simd.f32x8.splat(1.0f32 / 8160.0f32)
+    std.simd.i32x8.to_f32(sums8(act, w, 16u64)) * std.simd.f32x8.splat(1.0f32 / 8160.0f32)
 }
 
 // Weights in the order `sums8` wants them, from rows of n activations each. pack256 interleaves the two halves of a block.
@@ -171,10 +196,10 @@ pub fn pack256(mut act: [u8; 512], at: u64, acc: [i16]) {
 }
 
 // The correction in centipawns for the side to move. sets: from attack_summary; act: both sides' activations, packed;
-// z: the 16 hidden units (0..127).
+// z0, z1: the 16 hidden units (0..127).
 @inline(never)
 @overflow(wrap)
-pub fn grid_evaluate(g: GridNet, b: Board, att: AttackTables, sets: [u64; 12], act: [u8; 512], z: [i32; 16], bucket: u64) -> i32 {
+pub fn grid_evaluate(g: GridNet, b: Board, att: AttackTables, sets: [u64; 12], act: [u8; 512], z0: simd<i32, 8>, z1: simd<i32, 8>, bucket: u64) -> i32 {
     let own = g.own.view_of()[0u64..32768u64]
     let opp = g.opp.view_of()[0u64..32768u64]
     let v = g.v.view_of()[0u64..65536u64]
@@ -187,10 +212,25 @@ pub fn grid_evaluate(g: GridNet, b: Board, att: AttackTables, sets: [u64; 12], a
     // The mover's board: black is turned around, and a king on the right half is mirrored to the left.
     let flip = if us == 0u64 { 0u64 } else { 56u64 }
     let turn = flip ^ (if ((b.king_sq[us].to_u64() ^ flip) & 7u64) >= 4u64 { 7u64 } else { 0u64 })
-    let who: [u64; 16] = [0u64; 16]
-    for t in 0..6u64 {
-        who[us * 6u64 + t] = (t + 1u64) * 4096u64
-        who[(us ^ 1u64) * 6u64 + t] = (t + 7u64) * 4096u64
+    // Which row of each table every square needs, 16 squares at a time: attackers' word, and what stands there on which square.
+    let wi: [i16; 64] = [0i16; 64]
+    let wj: [i16; 64] = [0i16; 64]
+    let wr: [i16; 64] = [0i16; 64]
+    rows_of(mine, my_king, mut wi)
+    rows_of(hers, her_king, mut wj)
+    let code = std.simd.u8x16.from_array(if us == 0u64 {
+        [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 0u8, 0u8, 0u8, 0u8]
+    } else {
+        [7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 0u8, 0u8, 0u8, 0u8]
+    })
+    let here = std.simd.i16x16.from_array([0i16, 1i16, 2i16, 3i16, 4i16, 5i16, 6i16, 7i16, 8i16, 9i16, 10i16, 11i16, 12i16, 13i16, 14i16, 15i16])
+    let facing = std.simd.i16x16.splat(turn.to_i16())
+    let six = std.simd.i16x16.splat(6i16)
+    let k: u64 = 0u64
+    while k < 64u64 {
+        let c = std.simd.i16x16.widen_u8(std.simd.u8x16.swizzle(code, std.simd.u8x16.load(b.mailbox, k)))
+        std.simd.i16x16.store_slice((c << six) | ((here | std.simd.i16x16.splat(k.to_i16())) ^ facing), mut wr, k)
+        k += 16u64
     }
     let zi = std.simd.i32x8.splat(0i32)
     let p0 = zi
@@ -203,28 +243,24 @@ pub fn grid_evaluate(g: GridNet, b: Board, att: AttackTables, sets: [u64; 12], a
     let q3 = zi
     let s: u64 = 0u64
     while s < 64u64 {
-        let m = mine[s >> 3u64] >> ((s & 4u64) * 8u64)
-        let h = hers[s >> 3u64] >> ((s & 4u64) * 8u64)
-        let mk = my_king >> s
-        let hk = her_king >> s
-        let i0 = ((((m >> 0u64) & 255u64) | (((mk >> 0u64) & 1u64) << 8u64)) * 64u64) & 32704u64
-        let j0 = ((((h >> 0u64) & 255u64) | (((hk >> 0u64) & 1u64) << 8u64)) * 64u64) & 32704u64
-        let r0 = (who[b.mailbox[s + 0u64].to_u64() & 15u64] + (((s + 0u64) ^ turn) & 63u64) * 64u64) & 65472u64
+        let i0 = (wi[s].to_u64() & 511u64) * 64u64
+        let j0 = (wj[s].to_u64() & 511u64) * 64u64
+        let r0 = (wr[s].to_u64() & 1023u64) * 64u64
         p0 = std.simd.i8x32.sdot(p0, heard(own, opp, i0, j0), std.simd.i8x32.load_slice(v, r0))
         q0 = std.simd.i8x32.sdot(q0, heard(own, opp, i0 + 32u64, j0 + 32u64), std.simd.i8x32.load_slice(v, r0 + 32u64))
-        let i1 = ((((m >> 8u64) & 255u64) | (((mk >> 1u64) & 1u64) << 8u64)) * 64u64) & 32704u64
-        let j1 = ((((h >> 8u64) & 255u64) | (((hk >> 1u64) & 1u64) << 8u64)) * 64u64) & 32704u64
-        let r1 = (who[b.mailbox[s + 1u64].to_u64() & 15u64] + (((s + 1u64) ^ turn) & 63u64) * 64u64) & 65472u64
+        let i1 = (wi[s + 1u64].to_u64() & 511u64) * 64u64
+        let j1 = (wj[s + 1u64].to_u64() & 511u64) * 64u64
+        let r1 = (wr[s + 1u64].to_u64() & 1023u64) * 64u64
         p1 = std.simd.i8x32.sdot(p1, heard(own, opp, i1, j1), std.simd.i8x32.load_slice(v, r1))
         q1 = std.simd.i8x32.sdot(q1, heard(own, opp, i1 + 32u64, j1 + 32u64), std.simd.i8x32.load_slice(v, r1 + 32u64))
-        let i2 = ((((m >> 16u64) & 255u64) | (((mk >> 2u64) & 1u64) << 8u64)) * 64u64) & 32704u64
-        let j2 = ((((h >> 16u64) & 255u64) | (((hk >> 2u64) & 1u64) << 8u64)) * 64u64) & 32704u64
-        let r2 = (who[b.mailbox[s + 2u64].to_u64() & 15u64] + (((s + 2u64) ^ turn) & 63u64) * 64u64) & 65472u64
+        let i2 = (wi[s + 2u64].to_u64() & 511u64) * 64u64
+        let j2 = (wj[s + 2u64].to_u64() & 511u64) * 64u64
+        let r2 = (wr[s + 2u64].to_u64() & 1023u64) * 64u64
         p2 = std.simd.i8x32.sdot(p2, heard(own, opp, i2, j2), std.simd.i8x32.load_slice(v, r2))
         q2 = std.simd.i8x32.sdot(q2, heard(own, opp, i2 + 32u64, j2 + 32u64), std.simd.i8x32.load_slice(v, r2 + 32u64))
-        let i3 = ((((m >> 24u64) & 255u64) | (((mk >> 3u64) & 1u64) << 8u64)) * 64u64) & 32704u64
-        let j3 = ((((h >> 24u64) & 255u64) | (((hk >> 3u64) & 1u64) << 8u64)) * 64u64) & 32704u64
-        let r3 = (who[b.mailbox[s + 3u64].to_u64() & 15u64] + (((s + 3u64) ^ turn) & 63u64) * 64u64) & 65472u64
+        let i3 = (wi[s + 3u64].to_u64() & 511u64) * 64u64
+        let j3 = (wj[s + 3u64].to_u64() & 511u64) * 64u64
+        let r3 = (wr[s + 3u64].to_u64() & 1023u64) * 64u64
         p3 = std.simd.i8x32.sdot(p3, heard(own, opp, i3, j3), std.simd.i8x32.load_slice(v, r3))
         q3 = std.simd.i8x32.sdot(q3, heard(own, opp, i3 + 32u64, j3 + 32u64), std.simd.i8x32.load_slice(v, r3 + 32u64))
         s += 4u64
@@ -234,21 +270,39 @@ pub fn grid_evaluate(g: GridNet, b: Board, att: AttackTables, sets: [u64; 12], a
     let e1 = std.simd.i32x8.to_f32(std.simd.i32x8.wrapping_add(std.simd.i32x8.wrapping_add(q0, q1), std.simd.i32x8.wrapping_add(q2, q3)))
     std.simd.f32x8.store_slice(e0, mut x, 0u64)
     std.simd.f32x8.store_slice(e1, mut x, 8u64)
-    std.simd.f32x8.store_slice(std.simd.i32x8.to_f32(std.simd.i32x8.load_slice(z, 0u64)), mut x, 16u64)
-    std.simd.f32x8.store_slice(std.simd.i32x8.to_f32(std.simd.i32x8.load_slice(z, 8u64)), mut x, 24u64)
+    std.simd.f32x8.store_slice(std.simd.i32x8.to_f32(z0), mut x, 16u64)
+    std.simd.f32x8.store_slice(std.simd.i32x8.to_f32(z1), mut x, 24u64)
 
     let a = g.a.view_of()[0u64..8192u64]
     let cb = g.cb.view_of()[(bucket * 16u64)..(bucket * 16u64 + 16u64)]
     let n0 = std.simd.f32x8.load_slice(cb, 0u64) + neurons8(act, a[0u64..4096u64])
     let n1 = std.simd.f32x8.load_slice(cb, 8u64) + neurons8(act, a[4096u64..8192u64])
     let c = g.c.view_of()[0u64..512u64]
+    let zf = std.simd.f32x8.splat(0.0f32)
+    let u0 = zf
+    let u1 = zf
+    let v0 = zf
+    let v1 = zf
+    let w0 = zf
+    let w1 = zf
     let j: u64 = 0u64
     while j < 32u64 {
-        let t = std.simd.f32x8.splat(x[j])
-        n0 = std.simd.f32x8.fma(t, std.simd.f32x8.load_slice(c, j * 16u64), n0)
-        n1 = std.simd.f32x8.fma(t, std.simd.f32x8.load_slice(c, j * 16u64 + 8u64), n1)
-        j += 1u64
+        let t0 = std.simd.f32x8.splat(x[j])
+        n0 = std.simd.f32x8.fma(t0, std.simd.f32x8.load_slice(c, j * 16u64), n0)
+        n1 = std.simd.f32x8.fma(t0, std.simd.f32x8.load_slice(c, j * 16u64 + 8u64), n1)
+        let t1 = std.simd.f32x8.splat(x[j + 1u64])
+        u0 = std.simd.f32x8.fma(t1, std.simd.f32x8.load_slice(c, j * 16u64 + 16u64), u0)
+        u1 = std.simd.f32x8.fma(t1, std.simd.f32x8.load_slice(c, j * 16u64 + 24u64), u1)
+        let t2 = std.simd.f32x8.splat(x[j + 2u64])
+        v0 = std.simd.f32x8.fma(t2, std.simd.f32x8.load_slice(c, j * 16u64 + 32u64), v0)
+        v1 = std.simd.f32x8.fma(t2, std.simd.f32x8.load_slice(c, j * 16u64 + 40u64), v1)
+        let t3 = std.simd.f32x8.splat(x[j + 3u64])
+        w0 = std.simd.f32x8.fma(t3, std.simd.f32x8.load_slice(c, j * 16u64 + 48u64), w0)
+        w1 = std.simd.f32x8.fma(t3, std.simd.f32x8.load_slice(c, j * 16u64 + 56u64), w1)
+        j += 4u64
     }
+    n0 = (n0 + u0) + (v0 + w0)
+    n1 = (n1 + u1) + (v1 + w1)
     let o = g.o.view_of()[(bucket * 16u64)..(bucket * 16u64 + 16u64)]
     let lin = g.lin.view_of()[(bucket * 16u64)..(bucket * 16u64 + 16u64)]
     let zero = std.simd.f32x8.splat(0.0f32)
