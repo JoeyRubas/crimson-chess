@@ -1,15 +1,7 @@
 namespace crimson
 
-// Original first-principles bootstrap evaluator (used ONLY to bootstrap Gen-0 self-play
-// before our neural network CrimsonNet takes over).
-// Also defines EvalOutput (score + volatility + latent feature vector for Insight #2 & #3).
-
-@derive(Copy)
-pub struct EvalOutput {
-    pub score: i32,         // side-to-move centipawns
-    pub volatility: i32,    // predicted evaluation uncertainty / sharpness (0..300 cp)
-    pub extra: i32,         // what the deeper layers added to the quick output (0 when they were not asked)
-}
+// Hand-made evaluation from first principles: material, mobility, pawns, king safety. It produced the very first self-play games
+// and is what the engine falls back on when it is started without a network.
 
 // First-principles MG/EG piece values
 const MG_VAL: [i32; 6] = [95i32, 315i32, 335i32, 505i32, 980i32, 0i32]
@@ -33,7 +25,7 @@ fn rel_rank(color: u8, sq: u64) -> i32 {
 }
 
 @overflow(wrap)
-pub fn evaluate_bootstrap(b: Board, att: AttackTables) -> EvalOutput {
+pub fn evaluate_bootstrap(b: Board, att: AttackTables) -> i32 {
     let mg: i32 = 0i32
     let eg: i32 = 0i32
     let phase: i32 = 0i32
@@ -219,7 +211,6 @@ pub fn evaluate_bootstrap(b: Board, att: AttackTables) -> EvalOutput {
     let stm_score = (if b.side == WHITE { tapered } else { -tapered }) + tempo
 
     // Rough heuristic volatility estimate for bootstrap mode (replaced by Neural Volatility Head in NNUE!)
-    let vol = std.num.clamp<i32>(20i32 + tension_count * 10i32 + clamped_phase * 2i32, 15i32, 220i32)
 
-    EvalOutput { score: stm_score, volatility: vol, extra: 0i32 }
+    stm_score
 }

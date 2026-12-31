@@ -31,6 +31,16 @@ pub fn GridNet.empty() -> GridNet {
 }
 
 @overflow(wrap)
+fn read_f32s(d: [u8], mut pos: u64, n: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(n)
+    for _ in 0..n {
+        out.push(std.f32.from_bits(read_i32_le(d, pos).to_u32()))
+        pos += 4u64
+    }
+    out
+}
+
+@overflow(wrap)
 fn read_bytes(d: [u8], mut pos: u64, n: u64, room: u64) -> Vec<i8> {
     let out = Vec.filled<i8>(room, 0i8)
     for i in 0..n { out[i] = d[pos + i].to_i8() }
@@ -182,23 +192,10 @@ pub fn packed_rows(d: [i8], rows: u64, n: u64) -> Vec<i8> {
     out
 }
 
+// Running sums clipped to 0..127 and packed into bytes; the two halves of every 32 are interleaved.
 @inline(always)
 @overflow(wrap)
 pub fn pack256(mut act: [u8; 512], at: u64, acc: [i16]) {
-    let one = std.simd.i16x16.splat(1i16)
-    let i: u64 = 0u64
-    while i < 256u64 {
-        let x = clip255(ld(acc, i)) >> one
-        let y = clip255(ld(acc, i + 16u64)) >> one
-        std.simd.i16x16.store(x | (y << std.simd.i16x16.splat(8i16)), mut act, at + i)
-        i += 32u64
-    }
-}
-
-// The same for running sums that are already at half scale.
-@inline(always)
-@overflow(wrap)
-pub fn pack_half(mut act: [u8; 512], at: u64, acc: [i16]) {
     let lo = std.simd.i16x16.splat(0i16)
     let hi = std.simd.i16x16.splat(127i16)
     let i: u64 = 0u64

@@ -5,7 +5,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
         let z = Zobrist.init()
         let att = AttackTables.init()
         let args = std.os.args()
-        // Laboratory games: CRIMSON_TB opens the endgame tables, x_tb=5 lets a side use them.
+        // Laboratory games: CRIMSON_TB opens the endgame tables, tb_men=5 lets a side use them.
         let tb_dir = std.sys.Env.var("CRIMSON_TB") ?? ""
         let _ = if tb_dir.is_empty() { 0u64 } else { open_tables(tb_dir, z) }
         if args.len() > 0u64 && args[0] == "bench" {
@@ -22,12 +22,10 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
             return
         }
         if args.len() > 8u64 && args[0] == "mine" {
-            // crimson mine <out> <pairs> <soft_nodes | bank+inc> <threads> <seed> <net> <leaf_gap> <tune 0|1> [startspec] [fact_depth] [fact_share/256]
+            // crimson mine <out> <pairs> <soft_nodes | bank+inc> <threads> <seed> <net> <leaf_gap> <tune 0|1> [startspec]
             run_mine(args[1], std.num.parse_u64(args[2]) ?? 100u64, args[3],
                 std.num.parse_u64(args[4]) ?? 2u64, std.num.parse_u64(args[5]) ?? 1u64, args[6],
-                std.num.parse_u64(args[7]) ?? 0u64, args[8] == "1", if args.len() > 9u64 { args[9] } else { "-" },
-                if args.len() > 10u64 { std.num.parse_u64(args[10]) ?? 0u64 } else { 0u64 },
-                if args.len() > 11u64 { std.num.parse_u64(args[11]) ?? 256u64 } else { 256u64 }, att, z)
+                std.num.parse_u64(args[7]) ?? 0u64, args[8] == "1", if args.len() > 9u64 { args[9] } else { "-" }, att, z)
             return
         }
         if args.len() > 8u64 && args[0] == "screen" {
@@ -40,7 +38,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
             // crimson label <in> <out> <nodes> <threads> <net> [max_records] [spec]
             run_label(args[1], args[2], std.num.parse_u64(args[3]) ?? 1000u64, std.num.parse_u64(args[4]) ?? 2u64, args[5],
                 if args.len() > 6u64 { std.num.parse_u64(args[6]) ?? 1000000000u64 } else { 1000000000u64 },
-                if args.len() > 7u64 { args[7] } else { "x_corr=0" }, att, z)
+                if args.len() > 7u64 { args[7] } else { "learn_corr=0" }, att, z)
             return
         }
         if args.len() > 4u64 && args[0] == "evals" {
@@ -56,17 +54,6 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
             let nps = if dt > 0u64 { (nodes * 1000000000u64) / dt } else { 0u64 }
             let s = "perft($d) = $nodes ($nps nps)\n"
             let _ = std.sys.Stdio.write_out(s) catch { _ => () }
-            return
-        }
-        if args.len() > 0u64 && args[0] == "datagen" {
-            // crimson datagen <out_path> <num_games> <nodes_per_move> <threads> <seed> [net_path]
-            let out_path = if args.len() > 1u64 { args[1] } else { "data/gen0.bin" }
-            let num_games = if args.len() > 2u64 { std.num.parse_u64(args[2]) ?? 1000u64 } else { 1000u64 }
-            let nodes_pm = if args.len() > 3u64 { std.num.parse_u64(args[3]) ?? 5000u64 } else { 5000u64 }
-            let n_threads = if args.len() > 4u64 { std.num.parse_u64(args[4]) ?? 2u64 } else { 2u64 }
-            let seed = if args.len() > 5u64 { std.num.parse_u64(args[5]) ?? 12345u64 } else { 12345u64 }
-            let net_p = if args.len() > 6u64 { args[6] } else { "" }
-            run_datagen(out_path, num_games, nodes_pm, n_threads, seed, net_p, att, z)
             return
         }
         if args.len() > 0u64 && args[0] == "tables" {

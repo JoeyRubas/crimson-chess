@@ -1,6 +1,6 @@
 namespace crimson
 
-// Full UCI Protocol + Lazy SMP + EvalFile loading + Bench + Perft CLI
+// The UCI front end: options, position, go, stop; several threads share one hash table.
 
 fn parse_uci_move(b: Board, s: str, att: AttackTables) -> u32 {
     let ml = MoveList.new()
@@ -83,7 +83,7 @@ const BENCH_FENS: [str; 12] = [
 pub fn run_bench(depth: i32, net_path: str, spec: str, att: AttackTables, z: Zobrist) needs { std.sys.Stdio, std.sys.Fs, Tables } {
     let net = if !net_path.is_empty() { CrimsonNet.load(net_path) } else { CrimsonNet.empty() }
     let tt = TranspositionTable.new(16u64)
-    let worker = SearchWorker.new(0u64, InsightFlags.all_on())
+    let worker = SearchWorker.new(0u64)
     apply_params(mut worker.prm, spec)
     let stop_flag = std.sync.Atomic.new<bool>(false)
     let t0 = std.perf.now_ns()
@@ -117,8 +117,7 @@ pub fn run_uci(default_net_path: str, att: AttackTables, z: Zobrist) needs { std
     let hash_mb: u64 = 64u64
     let threads: u64 = 1u64
     let tt = TranspositionTable.new(hash_mb)
-    let flags = InsightFlags.all_on()
-    let worker = SearchWorker.new(0u64, flags)
+    let worker = SearchWorker.new(0u64)
     let board = Board.from_fen(STARTPOS_FEN, z)
     let stop_flag = std.sync.Atomic.new<bool>(false)
     let net = if !default_net_path.is_empty() { CrimsonNet.load(default_net_path) } else { CrimsonNet.empty() }
@@ -165,11 +164,6 @@ pub fn run_uci(default_net_path: str, att: AttackTables, z: Zobrist) needs { std
             write_line("option name Threads type spin default 1 min 1 max 64")
             write_line("option name EvalFile type string default ")
             write_line("option name SyzygyPath type string default <empty>")
-            write_line("option name UseTension type check default true")
-            write_line("option name UseVolatility type check default true")
-            write_line("option name UseOnlineAdapt type check default true")
-            write_line("option name UsePolicyHead type check default true")
-            write_line("option name UseCrossBilinear type check default true")
             for k in 0..NP {
                 write_line("option name ${PARAM_NAMES[k]} type string default ${PARAM_DEF[k]}")
             }
@@ -211,23 +205,8 @@ pub fn run_uci(default_net_path: str, att: AttackTables, z: Zobrist) needs { std
                 worker.acc.clear_finny()
             } else if name == "SyzygyPath" {
                 let most = if val.is_empty() || val == "<empty>" { 0u64 } else { open_tables(val, z) }
-                worker.prm[P_X_TB] = most.to_i32()
+                worker.prm[P_TB_MEN] = most.to_i32()
                 write_line("info string endgame tables for up to $most pieces")
-            } else if name == "UseTension" {
-                flags.use_tension = val == "true"
-                worker.flags = flags
-            } else if name == "UseVolatility" {
-                flags.use_volatility = val == "true"
-                worker.flags = flags
-            } else if name == "UseOnlineAdapt" {
-                flags.use_online_adapt = val == "true"
-                worker.flags = flags
-            } else if name == "UsePolicyHead" {
-                flags.use_policy_head = val == "true"
-                worker.flags = flags
-            } else if name == "UseCrossBilinear" {
-                flags.use_cross_bilinear = val == "true"
-                worker.flags = flags
             }
         } else if cmd == "position" {
             let idx: u64 = 1u64
@@ -298,7 +277,6 @@ pub fn run_uci(default_net_path: str, att: AttackTables, z: Zobrist) needs { std
 
             tt.new_search()
             stop_flag.store(false, std.sync.Ordering.Relaxed)
-            worker.decay_online_weights()
 
             let limits = SearchLimits {
                 max_depth,
@@ -328,7 +306,7 @@ pub fn run_uci(default_net_path: str, att: AttackTables, z: Zobrist) needs { std
                     for tid in 1..threads {
                         let h = fork {
                             let b_copy = board.clone()
-                            let hw = SearchWorker.new(tid, flags)
+                            let hw = SearchWorker.new(tid)
                             hw.prm = prm
                             let hr = search_position(mut hw, mut b_copy, helper_lim, att, z, tt, net, stop_flag)
                             hr.best_move
@@ -364,8 +342,8 @@ pub fn run_uci(default_net_path: str, att: AttackTables, z: Zobrist) needs { std
             if net.loaded {
                 acc_reset_root(mut worker.acc, net, board)
             }
-            let ev = eval_pos(mut worker, board, 0u64, att, net, true, 0i32, 0i32, 0i32)
-            write_line("eval: ${ev.score} cp, volatility: ${ev.volatility} cp (nnue=${net.loaded})")
+            let ev = eval_pos(mut worker, board, 0u64, att, net, EV_FULL, 0i32, 0i32)
+            write_line("eval: $ev cp for the side to move (network: ${net.loaded})")
         } else if cmd == "stop" {
             stop_flag.store(true, std.sync.Ordering.Relaxed)
         } else if cmd == "quit" {

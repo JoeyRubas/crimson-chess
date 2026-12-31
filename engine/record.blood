@@ -1,0 +1,121 @@
+namespace crimson
+
+// One training position as 52 bytes, the format every tool here reads and writes:
+//   [0..8]:   occ (u64 LE)
+//   [8..24]:  pieces nibbles (16 bytes, up to 32 pieces in LSB-order of occ; 4 bits each: 0..11)
+//   [24]:     stm (u8: 0=W, 1=B)
+//   [25]:     ksq_w (u8)
+//   [26]:     ksq_b (u8)
+//   [27]:     result_wdl (u8: 0=loss, 1=draw, 2=win from STM perspective)
+//   [28..30]: search_score (i16 LE, STM cp)
+//   [30..32]: static_eval (i16 LE, STM cp)
+//   [32..34]: best_move (u16 LE, packed move)
+//   [34]:     sample_flags (u8: bit0=is_quiet, bit1=in_check)
+//   [35]:     piece_count (u8)
+//   [36..44]: tension_lo (u64 LE, tactical bits 0..63)
+//   [44..48]: tension_hi (u32 LE, tactical bits 64..95)
+//   [48..50]: swing_cp (u16 LE, |search_score - static_eval| capped at 1000)
+//   [50..52]: ply (u16 LE)
+
+@derive(Copy)
+struct PendingSample {
+    occ: u64,
+    nibbles: [u8; 16],
+    stm: u8,
+    ksq_w: u8,
+    ksq_b: u8,
+    search_score: i16,
+    static_eval: i16,
+    best_move: u16,
+    sample_flags: u8,
+    piece_count: u8,
+    tension_lo: u64,
+    tension_hi: u32,
+    swing_cp: u16,
+    ply: u16,
+}
+
+@overflow(wrap)
+fn pack_sample(
+    b: Board,
+    att: AttackTables,
+    search_score: i32,
+    static_eval: i32,
+    best_move: u32,
+    is_quiet: bool,
+    in_chk: bool,
+    ply: u64,
+) -> PendingSample {
+    let nibbles: [u8; 16] = [0u8; 16]
+    let occ = b.occ[2]
+    let tmp = occ
+    let idx: u64 = 0u64
+    while tmp != 0u64 && idx < 32u64 {
+        let sq = pop_lsb(mut tmp)
+        let pc = b.mailbox[sq] & 15u8
+        let byte_i = idx >> 1u64
+        if (idx & 1u64) == 0u64 {
+            nibbles[byte_i] = pc
+        } else {
+            nibbles[byte_i] |= pc << 4u8
+        }
+        idx += 1u64
+    }
+
+    // Extract exact 96-bit Insight #1 tactical tension bitmask
+    let t_idx: [u8; 96] = [0u8; 96]
+    let t_cnt = extract_tension_features(b, att, mut t_idx)
+    let t_lo: u64 = 0u64
+    let t_hi: u32 = 0u32
+    for k in 0..t_cnt {
+        let bit = t_idx[k].to_u64()
+        if bit < 64u64 {
+            t_lo |= 1u64 << bit
+        } else {
+            t_hi |= 1u32 << (bit - 64u64).to_u32()
+        }
+    }
+
+    let diff = search_score - static_eval
+    let abs_diff = if diff < 0i32 { -diff } else { diff }
+    let swing = std.num.min<i32>(abs_diff, 1000i32).to_u16()
+    let sflags: u8 = (if is_quiet { 1u8 } else { 0u8 }) | (if in_chk { 2u8 } else { 0u8 })
+
+    PendingSample {
+        occ,
+        nibbles,
+        stm: b.side,
+        ksq_w: b.king_sq[0],
+        ksq_b: b.king_sq[1],
+        search_score: std.num.clamp<i32>(search_score, -30000i32, 30000i32).to_i16(),
+        static_eval: std.num.clamp<i32>(static_eval, -30000i32, 30000i32).to_i16(),
+        best_move: (best_move & 0xffffu32).to_u16(),
+        sample_flags: sflags,
+        piece_count: occ.popcount().to_u8(),
+        tension_lo: t_lo,
+        tension_hi: t_hi,
+        swing_cp: swing,
+        ply: ply.to_u16(),
+    }
+}
+
+@overflow(wrap)
+fn serialize_sample(s: PendingSample, white_wdl: u8, mut out: std.bytes.Bytes) {
+    // white_wdl: 0=Black win, 1=Draw, 2=White win -> convert to STM perspective
+    let stm_wdl: u8 = if s.stm == WHITE { white_wdl } else { 2u8 - white_wdl }
+    out.push_u64_le(s.occ)
+    out.push_bytes(s.nibbles)
+    out.push_byte(s.stm)
+    out.push_byte(s.ksq_w)
+    out.push_byte(s.ksq_b)
+    out.push_byte(stm_wdl)
+    out.push_u16_le(s.search_score.to_u16())
+    out.push_u16_le(s.static_eval.to_u16())
+    out.push_u16_le(s.best_move)
+    out.push_byte(s.sample_flags)
+    out.push_byte(s.piece_count)
+    out.push_u64_le(s.tension_lo)
+    out.push_u32_le(s.tension_hi)
+    out.push_u16_le(s.swing_cp)
+    out.push_u16_le(s.ply)
+}

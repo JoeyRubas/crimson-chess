@@ -1,40 +1,27 @@
 namespace crimson
 
-// CrimsonNet v2: Hyper-Fast Pure-SIMD (i16x8.madd + u8x16.usdot) Multi-Head Architecture in Pure Blood
-// Implements ALL 5 Novel ML+Search Insights at 2.5M+ NPS single-core:
-//   #1 Bitboard-Derived Tactical Tension Input Stream (direct 96->8 value + 96->16 L2)
-//   #2 Dual-Head Value + Epistemic Volatility Predictor (sigma)
-//   #3 Online Search-Tree Residual Adaptation (16-dim NLMS fast weights over L2)
-//   #4 Accumulator-Shared Factorized Bilinear Policy Head (u[from] + v[to])
-//   #5 Cross-Perspective Bilinear Gating (stm[256..512] * ntm[256..512]) in pure i16x8.madd
+// The network, and everything needed to keep it cheap.
+//
+// First layer: every piece on every square, seen from each king's own half-board (16 king regions, mirrored), adds one row of
+// 512 numbers to a running sum per side. A move changes two to four rows, so the sums are updated and never recomputed.
+// After that three answers of rising cost, each correcting the one before:
+//   1. quick   768 products of the sums, and 96 tactical bits, weighed by how many pieces are left
+//   2. middle  16 neurons over the mover's sums and the same bits
+//   3. top     the attack layer (grid.blood)
+// The search says how far to go. The lowest bit of a score says whether the attack layer was asked.
 
-pub const NN_FT_BUCKETS: u64 = 8u64
-pub const NN_FT_IN: u64 = 6144u64        // 8 king buckets * 12 pieces * 64 squares (v2/v4/v5)
-pub const NN_FT_OUT: u64 = 512u64        // default FT width (v2/v4/v5)
-pub const NN_MAX_FT_OUT: u64 = 768u64    // max FT width (v6 supports 512 or 768!)
-pub const NN_HALF: u64 = 256u64
-pub const NN_L1_IN: u64 = 768u64         // 256 stm^2 + 256 ntm^2 + 256 (stm * ntm)
-pub const NN_L1_DEEP: u64 = 256u64       // v4: 256 spatial stm -> L2 (16)
-pub const NN_L2: u64 = 16u64             // v4/v6 latent width
-pub const NN_V5_L1_IN: u64 = 512u64      // v5: 256 stm + 256 ntm -> L1 (32)
-pub const NN_V5_L1: u64 = 32u64          // v5 hidden layer 1 (SCReLU)
-pub const NN_V5_L2: u64 = 32u64          // v5 hidden layer 2 (CReLU)
-pub const NN_MAX_LATENT: u64 = 32u64     // max latent width for SearchWorker stacks
-pub const NN_TENSION_IN: u64 = 96u64     // 48 us + 48 them tactical tension bits
-pub const NN_OUT_BUCKETS: u64 = 8u64
+pub const ACC_W: u64 = 512u64            // running sums per side
+pub const FT_ROWS: u64 = 12288u64        // 16 king regions * 12 pieces * 64 squares
+pub const FINNY: u64 = 64u64             // cached sums: 2 sides * 16 regions * 2 mirrorings
+pub const TENSION: u64 = 96u64           // tactical bits: 48 ours, 48 theirs
+pub const BUCKETS: u64 = 8u64            // output weights by piece count
+
+// How far to go.
+pub const EV_QUICK: u64 = 0u64
+pub const EV_MIDDLE: u64 = 1u64
+pub const EV_FULL: u64 = 2u64
 
 pub const KING_BUCKET: [u64; 64] = [
-    0u64, 0u64, 1u64, 2u64, 2u64, 1u64, 0u64, 0u64,
-    3u64, 3u64, 4u64, 4u64, 4u64, 4u64, 3u64, 3u64,
-    5u64, 5u64, 6u64, 6u64, 6u64, 6u64, 5u64, 5u64,
-    5u64, 5u64, 6u64, 6u64, 6u64, 6u64, 5u64, 5u64,
-    7u64, 7u64, 7u64, 7u64, 7u64, 7u64, 7u64, 7u64,
-    7u64, 7u64, 7u64, 7u64, 7u64, 7u64, 7u64, 7u64,
-    7u64, 7u64, 7u64, 7u64, 7u64, 7u64, 7u64, 7u64,
-    7u64, 7u64, 7u64, 7u64, 7u64, 7u64, 7u64, 7u64,
-]
-
-pub const KING_BUCKET_16: [u64; 64] = [
      0u64,  1u64,  2u64,  3u64,  3u64,  2u64,  1u64,  0u64,
      4u64,  5u64,  6u64,  7u64,  7u64,  6u64,  5u64,  4u64,
      8u64,  8u64,  9u64,  9u64,  9u64,  9u64,  8u64,  8u64,
@@ -47,75 +34,31 @@ pub const KING_BUCKET_16: [u64; 64] = [
 
 pub struct CrimsonNet {
     pub loaded: bool,
-    pub version: u32,            // 2 = v2, 4 = v4, 5 = v5, 6 = v6 (16B/32B), 7 = v7 (Tri-Bilinear), 8 = v8 (Rank-4 Joint Bilinear Policy!)
-    pub ft_buckets: u64,         // 8, 16, or 32
-    pub ft_out: u64,             // 512 or 768
-    pub l2_dim: u64,             // 16 for v2/v4/v6/v7/v8, 32 for v5
-    pub has_pol_r4: bool,        // true for v8 (Rank-4 joint 4096-way bilinear policy!)
-    pub ft_w: Vec<i16>,          // ft_in * ft_out (QA=255)
-    pub ft_b: Vec<i16>,          // ft_out (QA=255; half that scale in a current network)
-    pub ft_h: Vec<i8>,           // current networks: the first layer at half scale (QA=127.5), one byte a weight
-    pub out_w: Vec<i16>,         // 8 * l1_wide (QB=64, |w|<=127 for overflow-free i16x16.madd!)
-    pub out_b: Vec<i32>,         // 8 (scaled by 255*64 = 16320)
-    pub tension_val_w: Vec<i16>, // 8 * 96 (direct tactical tension value, scaled by 255 -> << 6)
-    pub l1_w: Vec<i8>,           // l1_out * l1_in (QW=64)
-    pub plain: bool,             // a current network: evaluate_plain can answer for it
-    pub l1_packed: Vec<i8>,      // the same for 16 neurons over 256 activations, in the order `sums8` wants (empty otherwise)
-    pub l1_b: Vec<i32>,          // l1_out (scaled by 16320)
-    pub tension_l2_w: Vec<i16>,  // 96 * l1_out (scaled by 255 -> << 6)
-    pub l2_w: Vec<i8>,           // v5 only: 32*32 (QW=64)
-    pub l2_b: Vec<i32>,          // v5 only: 32 (scaled by 127*64 = 8128)
-    pub deep_val_w: Vec<i16>,    // 8 * l2_dim (or 8*64 for v5), scaled by 256
-    pub vol_w: Vec<i16>,         // l2_dim (scaled by 256)
-    pub vol_b: i32,              // scaled by 32640 (or 32512 for v5)
-    pub pol_from_w: Vec<i32>,    // l2_dim * 64 (pre-widened for i32x8 SIMD!)
-    pub pol_from_b: Vec<i32>,    // 64 (pre-shifted << 7 for i32x8 SIMD!)
-    pub pol_to_w: Vec<i32>,      // l2_dim * 64
-    pub pol_to_b: Vec<i32>,      // 64
-    pub pol_u_w: Vec<i32>,       // v8/v9: 16 * 256 (4 ranks * 64 from squares)
-    pub pol_u_b: Vec<i32>,       // v8/v9: 256
-    pub pol_v_w: Vec<i32>,       // v8/v9: 16 * 256 (4 ranks * 64 to squares)
-    pub pol_v_b: Vec<i32>,       // v8/v9: 256
-    pub deep: DeepHead,          // CRMN0010 only
+    pub ft_w: Vec<i8>,           // FT_ROWS * ACC_W, 1.0 = 127.5
+    pub ft_b: Vec<i16>,          // ACC_W, 1.0 = 127.5
+    pub out_w: Vec<i16>,         // BUCKETS * 768, 1.0 = 64
+    pub out_b: Vec<i32>,         // BUCKETS, 1.0 = 16320
+    pub tension_w: Vec<i16>,     // BUCKETS * TENSION, 1.0 = 255
+    pub mid_w: Vec<i8>,          // 16 neurons * 256 sums in the order `sums8` wants, 1.0 = 64
+    pub mid_b: Vec<i32>,         // 16, 1.0 = 16320
+    pub mid_tension_w: Vec<i16>, // TENSION * 16, 1.0 = 255
+    pub mid_out: Vec<i16>,       // BUCKETS * 16, 1.0 = 256
     pub grid: GridNet,           // attack layer, when the file carries one
-    pub tiny: TinyNet,           // floor-and-ceiling network, likewise
 }
 
 pub fn CrimsonNet.empty() -> CrimsonNet {
     CrimsonNet {
         loaded: false,
-        version: 0u32,
-        ft_buckets: NN_FT_BUCKETS,
-        ft_out: NN_FT_OUT,
-        l2_dim: NN_L2,
-        has_pol_r4: false,
-        ft_w: Vec.new<i16>(),
+        ft_w: Vec.new<i8>(),
         ft_b: Vec.new<i16>(),
-        ft_h: Vec.new<i8>(),
         out_w: Vec.new<i16>(),
         out_b: Vec.new<i32>(),
-        tension_val_w: Vec.new<i16>(),
-        l1_w: Vec.new<i8>(),
-        plain: false,
-        l1_packed: Vec.new<i8>(),
-        l1_b: Vec.new<i32>(),
-        tension_l2_w: Vec.new<i16>(),
-        l2_w: Vec.new<i8>(),
-        l2_b: Vec.new<i32>(),
-        deep_val_w: Vec.new<i16>(),
-        vol_w: Vec.new<i16>(),
-        vol_b: 0i32,
-        pol_from_w: Vec.new<i32>(),
-        pol_from_b: Vec.new<i32>(),
-        pol_to_w: Vec.new<i32>(),
-        pol_to_b: Vec.new<i32>(),
-        pol_u_w: Vec.new<i32>(),
-        pol_u_b: Vec.new<i32>(),
-        pol_v_w: Vec.new<i32>(),
-        pol_v_b: Vec.new<i32>(),
-        deep: DeepHead.empty(),
+        tension_w: Vec.new<i16>(),
+        mid_w: Vec.new<i8>(),
+        mid_b: Vec.new<i32>(),
+        mid_tension_w: Vec.new<i16>(),
+        mid_out: Vec.new<i16>(),
         grid: GridNet.empty(),
-        tiny: TinyNet.empty(),
     }
 }
 
@@ -135,6 +78,24 @@ fn read_i32_le(data: [u8], pos: u64) -> i32 {
     (b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)).to_i32()
 }
 
+fn read_i16s(d: [u8], mut pos: u64, n: u64) -> Vec<i16> {
+    let out = Vec.with_capacity<i16>(n)
+    for _ in 0..n {
+        out.push(read_i16_le(d, pos))
+        pos += 2u64
+    }
+    out
+}
+
+fn read_i32s(d: [u8], mut pos: u64, n: u64) -> Vec<i32> {
+    let out = Vec.with_capacity<i32>(n)
+    for _ in 0..n {
+        out.push(read_i32_le(d, pos))
+        pos += 4u64
+    }
+    out
+}
+
 // Half of x, ties to the even neighbour so that rounding does not lean one way.
 @overflow(wrap)
 fn halved(x: i32) -> i32 {
@@ -142,294 +103,57 @@ fn halved(x: i32) -> i32 {
     if (x & 1i32) == 0i32 { h } else { h + (h & 1i32) }
 }
 
+// File: "CRMN0008", 16 regions, 512 wide, 16 neurons; then the tables below, little-endian. The volatility and policy heads the
+// first networks had still have their place in the file and are skipped. A network with an attack layer goes on with "GRD2".
 pub fn CrimsonNet.load(path: str) -> CrimsonNet needs { std.sys.Fs } {
     let raw = std.sys.Fs.read(path) catch { _ => return CrimsonNet.empty() }
     let d: [u8] = raw.view_of()
-    if d.len() < 32u64 {
-        return CrimsonNet.empty()
+    let old_heads = 36u64 + 2u64 * (16u64 * 64u64 + 128u64) + 2u64 * (16u64 * 256u64 + 512u64)
+    let tables = 32u64 + FT_ROWS * ACC_W * 2u64 + ACC_W * 2u64 + BUCKETS * (768u64 * 2u64 + 4u64 + TENSION * 2u64) + 16u64 * 256u64 + 64u64 + TENSION * 32u64 + BUCKETS * 32u64
+    if d.len() < tables + old_heads { return CrimsonNet.empty() }
+    let magic: [u8; 8] = [67u8, 82u8, 77u8, 78u8, 48u8, 48u8, 48u8, 56u8]
+    for i in 0..8u64 {
+        if d[i] != magic[i] { return CrimsonNet.empty() }
     }
-    if d[0] == 67u8 && d[1] == 82u8 && d[2] == 77u8 && d[3] == 78u8 && d[6] == 49u8 && d[7] == 48u8 {
-        return load_v10(d)
-    }
-    // Accept magic "CRMN0002", "CRMN0004", "CRMN0005", "CRMN0006", "CRMN0007", "CRMN0008", or "CRMN0009" (Tri-Gate + Dual-Persp L2 + R4 Policy!)
-    if d[0] != 67u8 || d[1] != 82u8 || d[2] != 77u8 || d[3] != 78u8
-        || d[4] != 48u8 || d[5] != 48u8 || d[6] != 48u8
-        || (d[7] != 50u8 && d[7] != 52u8 && d[7] != 53u8 && d[7] != 54u8 && d[7] != 55u8 && d[7] != 56u8 && d[7] != 57u8) {
-        return CrimsonNet.empty()
-    }
-    let version: u32 = if d[7] == 57u8 { 9u32 } else if d[7] == 56u8 { 8u32 } else if d[7] == 55u8 { 7u32 } else if d[7] == 54u8 { 6u32 } else if d[7] == 53u8 { 5u32 } else if d[7] == 52u8 { 4u32 } else { 2u32 }
-    let is_v9 = version == 9u32
-    let is_v8 = version == 8u32
-    let is_v7 = version == 7u32
-    let is_v6 = version == 6u32
-    let is_v5 = version == 5u32
-    let is_v4 = version == 4u32
-    let ft_buckets: u64 = if is_v6 || is_v7 || is_v8 || is_v9 { read_i32_le(d, 12u64).to_u64() } else { NN_FT_BUCKETS }
-    let ft_out: u64 = if is_v6 || is_v7 || is_v8 || is_v9 { read_i32_le(d, 16u64).to_u64() } else { NN_FT_OUT }
-    if (ft_buckets != 8u64 && ft_buckets != 16u64 && ft_buckets != 32u64) || (ft_out != 512u64 && ft_out != 768u64) {
-        return CrimsonNet.empty()
-    }
-    let ft_in = ft_buckets * 768u64
-    let half = ft_out >> 1u64
-    let l1_wide = if is_v9 { half * 4u64 } else if is_v7 { 768u64 } else { half * 3u64 }
-    let l1_in = if is_v5 { NN_V5_L1_IN } else if is_v9 { half * 2u64 } else if is_v7 { 256u64 } else { half }
-    let l1_out = if is_v5 { NN_V5_L1 } else { NN_L2 }
-    let l2_dim = if is_v5 { NN_V5_L2 } else { NN_L2 }
-    let deep_w_cnt = if is_v5 { NN_OUT_BUCKETS * (NN_V5_L1 + NN_V5_L2) } else if is_v4 || is_v6 || is_v7 || is_v8 || is_v9 { NN_OUT_BUCKETS * NN_L2 } else { 0u64 }
-    let l2_bytes = if is_v5 { NN_V5_L2 * NN_V5_L1 + NN_V5_L2 * 4u64 } else { 0u64 }
-    let has_r4 = is_v8 || is_v9
-    let pol_r4_bytes = if has_r4 { 2u64 * (l2_dim * 256u64 + 256u64 * 2u64) } else { 0u64 }
-
-    let expected: u64 = 32u64
-        + ft_in * ft_out * 2u64
-        + ft_out * 2u64
-        + NN_OUT_BUCKETS * l1_wide * 2u64
-        + NN_OUT_BUCKETS * 4u64
-        + NN_OUT_BUCKETS * NN_TENSION_IN * 2u64
-        + l1_out * l1_in
-        + l1_out * 4u64
-        + NN_TENSION_IN * l1_out * 2u64
-        + l2_bytes
-        + deep_w_cnt * 2u64
-        + l2_dim * 2u64 + 4u64
-        + l2_dim * 64u64 + 64u64 * 2u64
-        + l2_dim * 64u64 + 64u64 * 2u64
-        + pol_r4_bytes
-
-    if d.len() < expected {
-        return CrimsonNet.empty()
-    }
+    if read_i32_le(d, 12u64) != 16i32 || read_i32_le(d, 16u64) != 512i32 { return CrimsonNet.empty() }
 
     let pos: u64 = 32u64
-
-    let ft_w = Vec.with_capacity<i16>(ft_in * ft_out)
-    for _ in 0..(ft_in * ft_out) {
-        ft_w.push(read_i16_le(d, pos))
-        pos += 2u64
-    }
-
-    let ft_b = Vec.with_capacity<i16>(ft_out)
-    for _ in 0..ft_out {
-        ft_b.push(read_i16_le(d, pos))
-        pos += 2u64
-    }
-
-    let out_w = Vec.with_capacity<i16>(NN_OUT_BUCKETS * l1_wide)
-    for _ in 0..(NN_OUT_BUCKETS * l1_wide) {
-        out_w.push(read_i16_le(d, pos))
-        pos += 2u64
-    }
-
-    let out_b = Vec.with_capacity<i32>(NN_OUT_BUCKETS)
-    for _ in 0..NN_OUT_BUCKETS {
-        out_b.push(read_i32_le(d, pos))
-        pos += 4u64
-    }
-
-    let tension_val_w = Vec.with_capacity<i16>(NN_OUT_BUCKETS * NN_TENSION_IN)
-    for _ in 0..(NN_OUT_BUCKETS * NN_TENSION_IN) {
-        tension_val_w.push(read_i16_le(d, pos))
-        pos += 2u64
-    }
-
-    let l1_w = Vec.with_capacity<i8>(l1_out * l1_in)
-    for _ in 0..(l1_out * l1_in) {
-        l1_w.push(d[pos].to_i8())
-        pos += 1u64
-    }
-
-    let l1_b = Vec.with_capacity<i32>(l1_out)
-    for _ in 0..l1_out {
-        l1_b.push(read_i32_le(d, pos))
-        pos += 4u64
-    }
-
-    let tension_l2_w = Vec.with_capacity<i16>(NN_TENSION_IN * l1_out)
-    for _ in 0..(NN_TENSION_IN * l1_out) {
-        tension_l2_w.push(read_i16_le(d, pos))
-        pos += 2u64
-    }
-
-    let l2_w = Vec.with_capacity<i8>(if is_v5 { NN_V5_L2 * NN_V5_L1 } else { 0u64 })
-    let l2_b = Vec.with_capacity<i32>(if is_v5 { NN_V5_L2 } else { 0u64 })
-    if is_v5 {
-        for _ in 0..(NN_V5_L2 * NN_V5_L1) {
-            l2_w.push(d[pos].to_i8())
-            pos += 1u64
-        }
-        for _ in 0..NN_V5_L2 {
-            l2_b.push(read_i32_le(d, pos))
-            pos += 4u64
-        }
-    }
-
-    let dv_alloc = if is_v5 { NN_OUT_BUCKETS * (NN_V5_L1 + NN_V5_L2) } else { NN_OUT_BUCKETS * NN_L2 }
-    let deep_val_w = Vec.with_capacity<i16>(dv_alloc)
-    if is_v4 || is_v5 || is_v6 || is_v7 || is_v8 || is_v9 {
-        for _ in 0..dv_alloc {
-            deep_val_w.push(read_i16_le(d, pos))
-            pos += 2u64
-        }
-    } else {
-        for _ in 0..dv_alloc {
-            deep_val_w.push(0i16)
-        }
-    }
-
-    let vol_w = Vec.with_capacity<i16>(l2_dim)
-    for _ in 0..l2_dim {
-        vol_w.push(read_i16_le(d, pos))
-        pos += 2u64
-    }
-    let vol_b = read_i32_le(d, pos)
-    pos += 4u64
-
-    let pol_from_w = Vec.with_capacity<i32>(l2_dim * 64u64)
-    for _ in 0..(l2_dim * 64u64) {
-        pol_from_w.push(d[pos].to_i8().to_i32())
-        pos += 1u64
-    }
-    let pol_from_b = Vec.with_capacity<i32>(64u64)
-    for _ in 0..64u64 {
-        pol_from_b.push(read_i16_le(d, pos).to_i32() << 7i32)
-        pos += 2u64
-    }
-
-    let pol_to_w = Vec.with_capacity<i32>(l2_dim * 64u64)
-    for _ in 0..(l2_dim * 64u64) {
-        pol_to_w.push(d[pos].to_i8().to_i32())
-        pos += 1u64
-    }
-    let pol_to_b = Vec.with_capacity<i32>(64u64)
-    for _ in 0..64u64 {
-        pol_to_b.push(read_i16_le(d, pos).to_i32() << 7i32)
-        pos += 2u64
-    }
-
-    let pol_u_w = Vec.with_capacity<i32>(if has_r4 { l2_dim * 256u64 } else { 0u64 })
-    let pol_u_b = Vec.with_capacity<i32>(if has_r4 { 256u64 } else { 0u64 })
-    let pol_v_w = Vec.with_capacity<i32>(if has_r4 { l2_dim * 256u64 } else { 0u64 })
-    let pol_v_b = Vec.with_capacity<i32>(if has_r4 { 256u64 } else { 0u64 })
-    if has_r4 {
-        for _ in 0..(l2_dim * 256u64) {
-            pol_u_w.push(d[pos].to_i8().to_i32())
-            pos += 1u64
-        }
-        for _ in 0..256u64 {
-            pol_u_b.push(read_i16_le(d, pos).to_i32() << 7i32)
-            pos += 2u64
-        }
-        for _ in 0..(l2_dim * 256u64) {
-            pol_v_w.push(d[pos].to_i8().to_i32())
-            pos += 1u64
-        }
-        for _ in 0..256u64 {
-            pol_v_b.push(read_i16_le(d, pos).to_i32() << 7i32)
-            pos += 2u64
-        }
-    }
-
-    let plain = version == 8u32 && ft_out == 512u64 && l1_out == 16u64 && l1_in == 256u64
-    let ft_h = Vec.with_capacity<i8>(if plain { ft_in * ft_out } else { 0u64 })
-    if plain {
-        for i in 0..(ft_in * ft_out) { ft_h.push(std.num.clamp<i32>(halved(ft_w[i].to_i32()), -127i32, 127i32).to_i8()) }
-        for i in 0..ft_out { ft_b[i] = halved(ft_b[i].to_i32()).to_i16() }
-    }
+    let n = FT_ROWS * ACC_W
+    let ft_w = Vec.with_capacity<i8>(n)
+    for i in 0..n { ft_w.push(std.num.clamp<i32>(halved(read_i16_le(d, pos + i * 2u64).to_i32()), -127i32, 127i32).to_i8()) }
+    pos += n * 2u64
+    let ft_b = read_i16s(d, mut pos, ACC_W)
+    for i in 0..ACC_W { ft_b[i] = halved(ft_b[i].to_i32()).to_i16() }
+    let out_w = read_i16s(d, mut pos, BUCKETS * 768u64)
+    let out_b = read_i32s(d, mut pos, BUCKETS)
+    let tension_w = read_i16s(d, mut pos, BUCKETS * TENSION)
+    let mid = read_bytes(d, mut pos, 4096u64, 4096u64)
+    let mid_b = read_i32s(d, mut pos, 16u64)
+    let mid_tension_w = read_i16s(d, mut pos, TENSION * 16u64)
+    let mid_out = read_i16s(d, mut pos, BUCKETS * 16u64)
     CrimsonNet {
         loaded: true,
-        version,
-        ft_buckets,
-        ft_out,
-        l2_dim,
-        has_pol_r4: has_r4,
         ft_w,
         ft_b,
-        ft_h,
         out_w,
         out_b,
-        tension_val_w,
-        l1_w: l1_w.clone(),
-        plain,
-        l1_packed: if (version == 6u32 || version == 8u32) && l1_out == 16u64 && l1_in == 256u64 { packed_rows(l1_w.view_of(), 16u64, 256u64) } else { Vec.new<i8>() },
-        l1_b,
-        tension_l2_w,
-        l2_w,
-        l2_b,
-        deep_val_w,
-        vol_w,
-        vol_b,
-        pol_from_w,
-        pol_from_b,
-        pol_to_w,
-        pol_to_b,
-        pol_u_w,
-        pol_u_b,
-        pol_v_w,
-        pol_v_b,
-        deep: DeepHead.empty(),
-        grid: if is_v8 && ft_out == 512u64 { GridNet.read(d, expected) } else { GridNet.empty() },
-        tiny: find_tiny(d, expected),
+        tension_w,
+        mid_w: packed_rows(mid.view_of(), 16u64, 256u64),
+        mid_b,
+        mid_tension_w,
+        mid_out,
+        grid: GridNet.read(d, tables + old_heads),
     }
 }
 
-// The tiny network comes after the attack layer if there is one, and right after the main tables if there is not.
-@overflow(wrap)
-fn find_tiny(d: [u8], end: u64) -> TinyNet {
-    let t = TinyNet.read(d, end)
-    if t.loaded { return t }
-    TinyNet.read(d, end + 16u64 + 1024u64 * GR_D + 13u64 * 64u64 * GR_D + GR_H * 512u64 + 4u64 * (GR_H * 32u64 + 8u64 * GR_H * 2u64 + 8u64 * GR_N))
-}
-
-// CRMN0010: header (magic, version, king buckets, transformer width, activation kind, activations, 0), transformer, deep head.
-@overflow(wrap)
-fn load_v10(d: [u8]) -> CrimsonNet {
-    let net = CrimsonNet.empty()
-    let bk = read_i32_le(d, 12u64).to_u64()
-    let fo = read_i32_le(d, 16u64).to_u64()
-    let kind = read_i32_le(d, 20u64).to_u64()
-    let na = read_i32_le(d, 24u64).to_u64()
-    let n = bk * 768u64 * fo
-    if fo != 512u64 || bk != 16u64 || d.len() < 32u64 + (n + fo) * 2u64 { return net }
-    let pos: u64 = 32u64
-    let w = Vec.with_capacity<i16>(n)
-    for _ in 0..n { w.push(read_i16_le(d, pos)); pos += 2u64 }
-    let b = Vec.with_capacity<i16>(fo)
-    for _ in 0..fo { b.push(read_i16_le(d, pos)); pos += 2u64 }
-    match DeepHead.read(d, pos, kind, na) {
-        .None => return net,
-        .Some(h) => {
-            net.deep = h
-            net.ft_w = w
-            net.ft_b = b
-            net.version = 10u32
-            net.ft_buckets = bk
-            net.ft_out = fo
-            net.loaded = true
-        }
-    }
-    net
-}
+// ---------------------------------------------------------------------------------------------------------------------
+// Running sums
 
 @inline(always)
 @overflow(wrap)
-fn king_bucket_for(ksq_rel: u64, ft_buckets: u64) -> u64 {
-    if ft_buckets == 32u64 {
-        let f = ksq_rel & 7u64
-        let mf = if f < 4u64 { f } else { 7u64 - f }
-        (ksq_rel >> 3u64) * 4u64 + mf
-    } else if ft_buckets == 16u64 {
-        KING_BUCKET_16[ksq_rel]
-    } else {
-        KING_BUCKET[ksq_rel]
-    }
-}
-
-@inline(always)
-@overflow(wrap)
-pub fn nn_feature_idx(persp: u8, ksq_raw: u64, pc: u8, sq: u64, ft_buckets: u64) -> u64 {
+pub fn feature_row(persp: u8, ksq_raw: u64, pc: u8, sq: u64) -> u64 {
     let ksq_rel = if persp == WHITE { ksq_raw } else { ksq_raw ^ 56u64 }
     let mirror: u64 = if file_of(ksq_rel) >= 4u64 { 7u64 } else { 0u64 }
-    let bucket = king_bucket_for(ksq_rel, ft_buckets)
     let p_rel = if persp == WHITE {
         pc.to_u64()
     } else {
@@ -437,17 +161,16 @@ pub fn nn_feature_idx(persp: u8, ksq_raw: u64, pc: u8, sq: u64, ft_buckets: u64)
         c.to_u64() * 6u64 + piece_type(pc).to_u64()
     }
     let sq_rel = (if persp == WHITE { sq } else { sq ^ 56u64 }) ^ mirror
-    (bucket * 768u64) + (p_rel * 64u64) + sq_rel
+    (KING_BUCKET[ksq_rel] * 768u64 + p_rel * 64u64 + sq_rel) * ACC_W
 }
 
+// Does this king move change which rows the side looks at?
 @inline(always)
 @overflow(wrap)
-pub fn nn_king_needs_refresh(persp: u8, old_ksq: u64, new_ksq: u64, ft_buckets: u64) -> bool {
+fn king_needs_refresh(persp: u8, old_ksq: u64, new_ksq: u64) -> bool {
     let ok = if persp == WHITE { old_ksq } else { old_ksq ^ 56u64 }
     let nk = if persp == WHITE { new_ksq } else { new_ksq ^ 56u64 }
-    let b_ok = king_bucket_for(ok, ft_buckets)
-    let b_nk = king_bucket_for(nk, ft_buckets)
-    (b_ok != b_nk) || ((file_of(ok) >= 4u64) != (file_of(nk) >= 4u64))
+    (KING_BUCKET[ok] != KING_BUCKET[nk]) || ((file_of(ok) >= 4u64) != (file_of(nk) >= 4u64))
 }
 
 @derive(Copy)
@@ -480,65 +203,31 @@ pub fn AccMoveDelta.empty() -> AccMoveDelta {
 }
 
 pub struct AccStack {
-    pub white: Vec<i16>,           // MAX_PLY * NN_MAX_FT_OUT (768)
-    pub black: Vec<i16>,           // MAX_PLY * NN_MAX_FT_OUT (768)
+    pub white: Vec<i16>,           // MAX_PLY * ACC_W
+    pub black: Vec<i16>,
     pub computed: [bool; 128],
     pub deltas: [AccMoveDelta; 128],
-    // Finny Accumulator Cache: [persp 2 * bucket 32 * mirror 2 = 128 slots]
-    pub finny_acc: Vec<i16>,       // 128 * NN_MAX_FT_OUT
-    pub finny_bb: Vec<u64>,        // 128 * 12
-    pub finny_valid: [bool; 128],
+    // The sums last seen with the king in each region, and the pieces they stand for: a king that crosses into another region
+    // pays only for what has changed since it was last there.
+    pub finny_acc: Vec<i16>,       // FINNY * ACC_W
+    pub finny_bb: Vec<u64>,        // FINNY * 12
+    pub finny_valid: [bool; 64],
 }
 
 pub fn AccStack.new() -> AccStack {
     AccStack {
-        white: Vec.filled<i16>(MAX_PLY * NN_MAX_FT_OUT, 0i16),
-        black: Vec.filled<i16>(MAX_PLY * NN_MAX_FT_OUT, 0i16),
+        white: Vec.filled<i16>(MAX_PLY * ACC_W, 0i16),
+        black: Vec.filled<i16>(MAX_PLY * ACC_W, 0i16),
         computed: [false; 128],
         deltas: [AccMoveDelta.empty(); 128],
-        finny_acc: Vec.filled<i16>(128u64 * NN_MAX_FT_OUT, 0i16),
-        finny_bb: Vec.filled<u64>(128u64 * 12u64, 0u64),
-        finny_valid: [false; 128],
+        finny_acc: Vec.filled<i16>(FINNY * ACC_W, 0i16),
+        finny_bb: Vec.filled<u64>(FINNY * 12u64, 0u64),
+        finny_valid: [false; 64],
     }
 }
 
 pub fn AccStack.clear_finny(mut st: AccStack) {
-    for i in 0..128u64 {
-        st.finny_valid[i] = false
-    }
-}
-
-@overflow(wrap)
-pub fn acc_refresh_persp(net: CrimsonNet, b: Board, persp: u8, mut dst: [i16]) {
-    let ft_b = net.ft_b.view_of()
-    let ft_w = net.ft_w.view_of()
-    let ft_out = net.ft_out
-    let ft_bkts = net.ft_buckets
-    let ksq = b.king_sq[persp.to_u64()].to_u64()
-
-    let i: u64 = 0u64
-    while i < ft_out {
-        let v = std.simd.i16x16.load_slice(ft_b, i)
-        std.simd.i16x16.store_slice(v, mut dst, i)
-        i += 16u64
-    }
-
-    for pc_u in 0..12u64 {
-        let bb = b.pieces[pc_u]
-        let pc = pc_u.to_u8()
-        while bb != 0u64 {
-            let sq = pop_lsb(mut bb)
-            let f = nn_feature_idx(persp, ksq, pc, sq, ft_bkts)
-            let row = f * ft_out
-            let j: u64 = 0u64
-            while j < ft_out {
-                let cur = std.simd.i16x16.load_slice(dst, j)
-                let w = std.simd.i16x16.load_slice(ft_w, row + j)
-                std.simd.i16x16.store_slice(std.simd.i16x16.wrapping_add(cur, w), mut dst, j)
-                j += 16u64
-            }
-        }
-    }
+    for i in 0..FINNY { st.finny_valid[i] = false }
 }
 
 // Row kernels. Every slice below is cut to a length the compiler can see, so its bounds are proven once per 64 lanes
@@ -556,84 +245,24 @@ fn ld(s: [i16], j: u64) -> simd<i16, 16> { std.simd.i16x16.load_slice(s, j) }
 
 @inline(always)
 @overflow(wrap)
-fn row_copy(src: [i16], src_off: u64, mut dst: [i16], dst_off: u64, n: u64) {
+fn row_copy(src: [i16], src_off: u64, mut dst: [i16], dst_off: u64) {
     let j: u64 = 0u64
-    while j < n {
+    while j < ACC_W {
         let s = src[(src_off + j)..(src_off + j + 64u64)]
         put4(mut dst[(dst_off + j)..(dst_off + j + 64u64)], ld(s, 0u64), ld(s, 16u64), ld(s, 32u64), ld(s, 48u64))
         j += 64u64
     }
 }
 
-// buf[dst] = buf[src] + sum(rows added) - sum(rows removed), with up to two of each.
-@inline(always)
-@overflow(wrap)
-fn row_update(mut buf: [i16], src: u64, dst: u64, w: [i16], n: u64, a0: u64, r0: u64, r1: u64, a1: u64, nr: u64, na: u64) {
-    let j: u64 = 0u64
-    while j < n {
-        let s = buf[(src + j)..(src + j + 64u64)]
-        let wa = w[(a0 + j)..(a0 + j + 64u64)]
-        let wr = w[(r0 + j)..(r0 + j + 64u64)]
-        let v0 = std.simd.i16x16.wrapping_add(std.simd.i16x16.wrapping_sub(ld(s, 0u64), ld(wr, 0u64)), ld(wa, 0u64))
-        let v1 = std.simd.i16x16.wrapping_add(std.simd.i16x16.wrapping_sub(ld(s, 16u64), ld(wr, 16u64)), ld(wa, 16u64))
-        let v2 = std.simd.i16x16.wrapping_add(std.simd.i16x16.wrapping_sub(ld(s, 32u64), ld(wr, 32u64)), ld(wa, 32u64))
-        let v3 = std.simd.i16x16.wrapping_add(std.simd.i16x16.wrapping_sub(ld(s, 48u64), ld(wr, 48u64)), ld(wa, 48u64))
-        if nr == 2u64 {
-            let wq = w[(r1 + j)..(r1 + j + 64u64)]
-            v0 = std.simd.i16x16.wrapping_sub(v0, ld(wq, 0u64))
-            v1 = std.simd.i16x16.wrapping_sub(v1, ld(wq, 16u64))
-            v2 = std.simd.i16x16.wrapping_sub(v2, ld(wq, 32u64))
-            v3 = std.simd.i16x16.wrapping_sub(v3, ld(wq, 48u64))
-        }
-        if na == 2u64 {
-            let wb = w[(a1 + j)..(a1 + j + 64u64)]
-            v0 = std.simd.i16x16.wrapping_add(v0, ld(wb, 0u64))
-            v1 = std.simd.i16x16.wrapping_add(v1, ld(wb, 16u64))
-            v2 = std.simd.i16x16.wrapping_add(v2, ld(wb, 32u64))
-            v3 = std.simd.i16x16.wrapping_add(v3, ld(wb, 48u64))
-        }
-        put4(mut buf[(dst + j)..(dst + j + 64u64)], v0, v1, v2, v3)
-        j += 64u64
-    }
-}
-
-// dst += or -= one weight row.
-@inline(always)
-@overflow(wrap)
-fn row_bump(mut dst: [i16], off: u64, w: [i16], r: u64, n: u64, add: bool) {
-    let j: u64 = 0u64
-    while j < n {
-        let s = dst[(off + j)..(off + j + 64u64)]
-        let x = w[(r + j)..(r + j + 64u64)]
-        let v0 = ld(s, 0u64)
-        let v1 = ld(s, 16u64)
-        let v2 = ld(s, 32u64)
-        let v3 = ld(s, 48u64)
-        if add {
-            v0 = std.simd.i16x16.wrapping_add(v0, ld(x, 0u64))
-            v1 = std.simd.i16x16.wrapping_add(v1, ld(x, 16u64))
-            v2 = std.simd.i16x16.wrapping_add(v2, ld(x, 32u64))
-            v3 = std.simd.i16x16.wrapping_add(v3, ld(x, 48u64))
-        } else {
-            v0 = std.simd.i16x16.wrapping_sub(v0, ld(x, 0u64))
-            v1 = std.simd.i16x16.wrapping_sub(v1, ld(x, 16u64))
-            v2 = std.simd.i16x16.wrapping_sub(v2, ld(x, 32u64))
-            v3 = std.simd.i16x16.wrapping_sub(v3, ld(x, 48u64))
-        }
-        put4(mut dst[(off + j)..(off + j + 64u64)], v0, v1, v2, v3)
-        j += 64u64
-    }
-}
-
-// The same for a first layer kept at one byte a weight.
 @inline(always)
 fn lb(s: [i8], j: u64) -> simd<i16, 16> { std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(s, j)) }
 
+// buf[dst] = buf[src] + sum(rows added) - sum(rows removed), with up to two of each.
 @inline(always)
 @overflow(wrap)
-fn row_update8(mut buf: [i16], src: u64, dst: u64, w: [i8], n: u64, a0: u64, r0: u64, r1: u64, a1: u64, nr: u64, na: u64) {
+fn row_update(mut buf: [i16], src: u64, dst: u64, w: [i8], a0: u64, r0: u64, r1: u64, a1: u64, nr: u64, na: u64) {
     let j: u64 = 0u64
-    while j < n {
+    while j < ACC_W {
         let s = buf[(src + j)..(src + j + 64u64)]
         let wa = w[(a0 + j)..(a0 + j + 64u64)]
         let wr = w[(r0 + j)..(r0 + j + 64u64)]
@@ -660,11 +289,12 @@ fn row_update8(mut buf: [i16], src: u64, dst: u64, w: [i8], n: u64, a0: u64, r0:
     }
 }
 
+// dst += or -= one row.
 @inline(always)
 @overflow(wrap)
-fn row_bump8(mut dst: [i16], off: u64, w: [i8], r: u64, n: u64, add: bool) {
+fn row_bump(mut dst: [i16], off: u64, w: [i8], r: u64, add: bool) {
     let j: u64 = 0u64
-    while j < n {
+    while j < ACC_W {
         let s = dst[(off + j)..(off + j + 64u64)]
         let x = w[(r + j)..(r + j + 64u64)]
         let v0 = ld(s, 0u64)
@@ -688,30 +318,25 @@ fn row_bump8(mut dst: [i16], off: u64, w: [i8], r: u64, n: u64, add: bool) {
 }
 
 @overflow(wrap)
-fn acc_refresh_finny_inplace(
+fn acc_refresh(
     net: CrimsonNet,
     b: Board,
     persp: u8,
     mut finny_acc: [i16],
     mut finny_bb: [u64],
-    mut finny_valid: [bool; 128],
+    mut finny_valid: [bool; 64],
     mut dst: [i16],
     dst_off: u64,
 ) {
-    let ft_b = net.ft_b.view_of()
-    let ft_w = net.ft_w.view_of()
-    let ft_out = net.ft_out
-    let ft_bkts = net.ft_buckets
+    let w = net.ft_w.view_of()
     let ksq = b.king_sq[persp.to_u64()].to_u64()
     let ksq_rel = if persp == WHITE { ksq } else { ksq ^ 56u64 }
-    let mirror_bit: u64 = if file_of(ksq_rel) >= 4u64 { 1u64 } else { 0u64 }
-    let bucket = king_bucket_for(ksq_rel, ft_bkts)
-    let slot = persp.to_u64() * 64u64 + bucket * 2u64 + mirror_bit
-    let f_off = slot * NN_MAX_FT_OUT
+    let slot = persp.to_u64() * 32u64 + KING_BUCKET[ksq_rel] * 2u64 + (if file_of(ksq_rel) >= 4u64 { 1u64 } else { 0u64 })
+    let f_off = slot * ACC_W
     let bb_off = slot * 12u64
 
     if !finny_valid[slot] {
-        row_copy(ft_b, 0u64, mut finny_acc, f_off, ft_out)
+        row_copy(net.ft_b.view_of(), 0u64, mut finny_acc, f_off)
         for pc_u in 0..12u64 { finny_bb[bb_off + pc_u] = 0u64 }
         finny_valid[slot] = true
     }
@@ -728,105 +353,65 @@ fn acc_refresh_finny_inplace(
         let pc = pc_u.to_u8()
         let r = old_bb & (~new_bb)
         while r != 0u64 {
-            rem[nr & 31u64] = nn_feature_idx(persp, ksq, pc, pop_lsb(mut r), ft_bkts) * ft_out
+            rem[nr & 31u64] = feature_row(persp, ksq, pc, pop_lsb(mut r))
             nr += 1u64
         }
         let a = new_bb & (~old_bb)
         while a != 0u64 {
-            add[na & 31u64] = nn_feature_idx(persp, ksq, pc, pop_lsb(mut a), ft_bkts) * ft_out
+            add[na & 31u64] = feature_row(persp, ksq, pc, pop_lsb(mut a))
             na += 1u64
         }
         finny_bb[bb_off + pc_u] = new_bb
     }
     let both = std.num.min<u64>(nr, na)
-    if net.plain {
-        let w = net.ft_h.view_of()
-        let i: u64 = 0u64
-        while i + 1u64 < both {
-            row_update8(mut finny_acc, f_off, f_off, w, ft_out, add[i & 31u64], rem[i & 31u64], rem[(i + 1u64) & 31u64], add[(i + 1u64) & 31u64], 2u64, 2u64)
-            i += 2u64
-        }
-        while i < both {
-            row_update8(mut finny_acc, f_off, f_off, w, ft_out, add[i & 31u64], rem[i & 31u64], 0u64, 0u64, 1u64, 1u64)
-            i += 1u64
-        }
-        for k in both..nr { row_bump8(mut finny_acc, f_off, w, rem[k & 31u64], ft_out, false) }
-        for k in both..na { row_bump8(mut finny_acc, f_off, w, add[k & 31u64], ft_out, true) }
-    } else {
-        let i: u64 = 0u64
-        while i + 1u64 < both {
-            row_update(mut finny_acc, f_off, f_off, ft_w, ft_out, add[i & 31u64], rem[i & 31u64], rem[(i + 1u64) & 31u64], add[(i + 1u64) & 31u64], 2u64, 2u64)
-            i += 2u64
-        }
-        while i < both {
-            row_update(mut finny_acc, f_off, f_off, ft_w, ft_out, add[i & 31u64], rem[i & 31u64], 0u64, 0u64, 1u64, 1u64)
-            i += 1u64
-        }
-        for k in both..nr { row_bump(mut finny_acc, f_off, ft_w, rem[k & 31u64], ft_out, false) }
-        for k in both..na { row_bump(mut finny_acc, f_off, ft_w, add[k & 31u64], ft_out, true) }
+    let i: u64 = 0u64
+    while i + 1u64 < both {
+        row_update(mut finny_acc, f_off, f_off, w, add[i & 31u64], rem[i & 31u64], rem[(i + 1u64) & 31u64], add[(i + 1u64) & 31u64], 2u64, 2u64)
+        i += 2u64
     }
-    row_copy(finny_acc, f_off, mut dst, dst_off, ft_out)
+    while i < both {
+        row_update(mut finny_acc, f_off, f_off, w, add[i & 31u64], rem[i & 31u64], 0u64, 0u64, 1u64, 1u64)
+        i += 1u64
+    }
+    for k in both..nr { row_bump(mut finny_acc, f_off, w, rem[k & 31u64], false) }
+    for k in both..na { row_bump(mut finny_acc, f_off, w, add[k & 31u64], true) }
+    row_copy(finny_acc, f_off, mut dst, dst_off)
 }
 
 @overflow(wrap)
-fn acc_apply_delta_inplace(
-    net: CrimsonNet,
-    persp: u8,
-    ksq: u64,
-    d: AccMoveDelta,
-    mut buf: [i16],
-    src_off: u64,
-    dst_off: u64,
-) {
-    let ft_w = net.ft_w.view_of()
-    let ft_out = net.ft_out
-    let bk = net.ft_buckets
+fn acc_apply(net: CrimsonNet, persp: u8, ksq: u64, d: AccMoveDelta, mut buf: [i16], src: u64, dst: u64) {
+    let w = net.ft_w.view_of()
     if d.num_rem == 0u8 {
         let j: u64 = 0u64
-        while j < ft_out {
-            let s = buf[(src_off + j)..(src_off + j + 64u64)]
+        while j < ACC_W {
+            let s = buf[(src + j)..(src + j + 64u64)]
             let v0 = ld(s, 0u64)
             let v1 = ld(s, 16u64)
             let v2 = ld(s, 32u64)
             let v3 = ld(s, 48u64)
-            put4(mut buf[(dst_off + j)..(dst_off + j + 64u64)], v0, v1, v2, v3)
+            put4(mut buf[(dst + j)..(dst + j + 64u64)], v0, v1, v2, v3)
             j += 64u64
         }
         return
     }
-    let r0 = nn_feature_idx(persp, ksq, d.rem_pc[0], d.rem_sq[0].to_u64(), bk) * ft_out
-    let a0 = nn_feature_idx(persp, ksq, d.add_pc[0], d.add_sq[0].to_u64(), bk) * ft_out
-    if net.plain {
-        let w = net.ft_h.view_of()
-        if d.num_rem == 1u8 {
-            row_update8(mut buf, src_off, dst_off, w, ft_out, a0, r0, 0u64, 0u64, 1u64, 1u64)
-            return
-        }
-        let r1 = nn_feature_idx(persp, ksq, d.rem_pc[1], d.rem_sq[1].to_u64(), bk) * ft_out
-        if d.num_add == 1u8 {
-            row_update8(mut buf, src_off, dst_off, w, ft_out, a0, r0, r1, 0u64, 2u64, 1u64)
-            return
-        }
-        let a1 = nn_feature_idx(persp, ksq, d.add_pc[1], d.add_sq[1].to_u64(), bk) * ft_out
-        row_update8(mut buf, src_off, dst_off, w, ft_out, a0, r0, r1, a1, 2u64, 2u64)
-        return
-    }
+    let r0 = feature_row(persp, ksq, d.rem_pc[0], d.rem_sq[0].to_u64())
+    let a0 = feature_row(persp, ksq, d.add_pc[0], d.add_sq[0].to_u64())
     if d.num_rem == 1u8 {
-        row_update(mut buf, src_off, dst_off, ft_w, ft_out, a0, r0, 0u64, 0u64, 1u64, 1u64)
+        row_update(mut buf, src, dst, w, a0, r0, 0u64, 0u64, 1u64, 1u64)
         return
     }
-    let r1 = nn_feature_idx(persp, ksq, d.rem_pc[1], d.rem_sq[1].to_u64(), bk) * ft_out
+    let r1 = feature_row(persp, ksq, d.rem_pc[1], d.rem_sq[1].to_u64())
     if d.num_add == 1u8 {
-        row_update(mut buf, src_off, dst_off, ft_w, ft_out, a0, r0, r1, 0u64, 2u64, 1u64)
+        row_update(mut buf, src, dst, w, a0, r0, r1, 0u64, 2u64, 1u64)
         return
     }
-    let a1 = nn_feature_idx(persp, ksq, d.add_pc[1], d.add_sq[1].to_u64(), bk) * ft_out
-    row_update(mut buf, src_off, dst_off, ft_w, ft_out, a0, r0, r1, a1, 2u64, 2u64)
+    let a1 = feature_row(persp, ksq, d.add_pc[1], d.add_sq[1].to_u64())
+    row_update(mut buf, src, dst, w, a0, r0, r1, a1, 2u64, 2u64)
 }
 
 @inline(always)
 @overflow(wrap)
-pub fn acc_record_move(mut st: AccStack, ply: u64, b: Board, m: u32, ft_buckets: u64) {
+pub fn acc_record_move(mut st: AccStack, ply: u64, b: Board, m: u32) {
     let child = ply + 1u64
     st.computed[child] = false
     let us = b.side
@@ -881,10 +466,10 @@ pub fn acc_record_move(mut st: AccStack, ply: u64, b: Board, m: u32, ft_buckets:
     if pt == PT_KING {
         if us == WHITE {
             d.ksq_w = to.to_u8()
-            d.refresh_w = nn_king_needs_refresh(WHITE, from, to, ft_buckets)
+            d.refresh_w = king_needs_refresh(WHITE, from, to)
         } else {
             d.ksq_b = to.to_u8()
-            d.refresh_b = nn_king_needs_refresh(BLACK, from, to, ft_buckets)
+            d.refresh_b = king_needs_refresh(BLACK, from, to)
         }
     }
 
@@ -914,8 +499,8 @@ pub fn acc_reset_root(mut st: AccStack, net: CrimsonNet, b: Board) {
     let fb = st.finny_bb.view_of_mut()
     let ws = st.white.view_of_mut()
     let bs = st.black.view_of_mut()
-    acc_refresh_finny_inplace(net, b, WHITE, mut fa, mut fb, mut st.finny_valid, mut ws, 0u64)
-    acc_refresh_finny_inplace(net, b, BLACK, mut fa, mut fb, mut st.finny_valid, mut bs, 0u64)
+    acc_refresh(net, b, WHITE, mut fa, mut fb, mut st.finny_valid, mut ws, 0u64)
+    acc_refresh(net, b, BLACK, mut fa, mut fb, mut st.finny_valid, mut bs, 0u64)
     st.computed[0] = true
 }
 
@@ -930,8 +515,8 @@ pub fn acc_ensure(mut st: AccStack, net: CrimsonNet, b: Board, ply: u64) {
         let fb = st.finny_bb.view_of_mut()
         let ws = st.white.view_of_mut()
         let bs = st.black.view_of_mut()
-        acc_refresh_finny_inplace(net, b, WHITE, mut fa, mut fb, mut st.finny_valid, mut ws, ply * NN_MAX_FT_OUT)
-        acc_refresh_finny_inplace(net, b, BLACK, mut fa, mut fb, mut st.finny_valid, mut bs, ply * NN_MAX_FT_OUT)
+        acc_refresh(net, b, WHITE, mut fa, mut fb, mut st.finny_valid, mut ws, ply * ACC_W)
+        acc_refresh(net, b, BLACK, mut fa, mut fb, mut st.finny_valid, mut bs, ply * ACC_W)
         st.computed[ply] = true
         return
     }
@@ -947,12 +532,12 @@ pub fn acc_ensure(mut st: AccStack, net: CrimsonNet, b: Board, ply: u64) {
         let fa = st.finny_acc.view_of_mut()
         let fb = st.finny_bb.view_of_mut()
         let ws = st.white.view_of_mut()
-        acc_refresh_finny_inplace(net, b, WHITE, mut fa, mut fb, mut st.finny_valid, mut ws, ply * NN_MAX_FT_OUT)
+        acc_refresh(net, b, WHITE, mut fa, mut fb, mut st.finny_valid, mut ws, ply * ACC_W)
     } else {
         let ws = st.white.view_of_mut()
         for p in (base_ply + 1u64)..(ply + 1u64) {
             let d = st.deltas[p]
-            acc_apply_delta_inplace(net, WHITE, d.ksq_w.to_u64(), d, mut ws, (p - 1u64) * NN_MAX_FT_OUT, p * NN_MAX_FT_OUT)
+            acc_apply(net, WHITE, d.ksq_w.to_u64(), d, mut ws, (p - 1u64) * ACC_W, p * ACC_W)
         }
     }
 
@@ -960,12 +545,12 @@ pub fn acc_ensure(mut st: AccStack, net: CrimsonNet, b: Board, ply: u64) {
         let fa = st.finny_acc.view_of_mut()
         let fb = st.finny_bb.view_of_mut()
         let bs = st.black.view_of_mut()
-        acc_refresh_finny_inplace(net, b, BLACK, mut fa, mut fb, mut st.finny_valid, mut bs, ply * NN_MAX_FT_OUT)
+        acc_refresh(net, b, BLACK, mut fa, mut fb, mut st.finny_valid, mut bs, ply * ACC_W)
     } else {
         let bs = st.black.view_of_mut()
         for p in (base_ply + 1u64)..(ply + 1u64) {
             let d = st.deltas[p]
-            acc_apply_delta_inplace(net, BLACK, d.ksq_b.to_u64(), d, mut bs, (p - 1u64) * NN_MAX_FT_OUT, p * NN_MAX_FT_OUT)
+            acc_apply(net, BLACK, d.ksq_b.to_u64(), d, mut bs, (p - 1u64) * ACC_W, p * ACC_W)
         }
     }
 
@@ -977,9 +562,10 @@ pub fn acc_ensure(mut st: AccStack, net: CrimsonNet, b: Board, ply: u64) {
     st.computed[ply] = true
 }
 
-// =========================================================================
-// INSIGHT #1: Bitboard-Derived Tactical Tension Feature Extractor (96 bits)
-// =========================================================================
+// ---------------------------------------------------------------------------------------------------------------------
+// Tactical bits: 48 per side, read off the bitboards (hanging and pinned pieces, attacks by something cheaper, pressure on the
+// king's surroundings, passed and isolated pawns, batteries, shelter, castling rights).
+
 @inline(always)
 @overflow(wrap)
 fn file_fill(bb: u64) -> u64 {
@@ -1009,8 +595,6 @@ fn tbit(cond: bool, bit: u64) -> u64 {
     if cond { 1u64 << bit } else { 0u64 }
 }
 
-// Fast SWAR + branchless bitmask tension extractor: returns (stm_48_bits, ntm_48_bits)
-// Bit-for-bit identical to the 96-bit tactical tension feature set!
 @overflow(wrap)
 pub fn extract_tension_masks(b: Board, att: AttackTables) -> (u64, u64) {
     let sets: [u64; 12] = [0u64; 12]
@@ -1256,286 +840,8 @@ pub fn extract_tension_features(b: Board, att: AttackTables, mut out_idx: [u8; 9
     cnt
 }
 
-// Pure 256-bit AVX2 / 2x-NEON i16x16.madd wide value evaluation!
-// Computes sum(clamp(stm[0..256])^2 * w0 + clamp(ntm[0..256])^2 * w1 + clamp(stm[256..512])*clamp(ntm[256..512]) * w2)
-@inline(always)
-@overflow(wrap)
-fn wide_tribilinear_madd(
-    stm: [i16],
-    ntm: [i16],
-    out_w: [i16],
-    w_base: u64,
-    use_cross: bool,
-) -> i32 {
-    let vzero = std.simd.i16x16.splat(0i16)
-    let v255 = std.simd.i16x16.splat(255i16)
-    let acc0 = std.simd.i32x8.splat(0i32)
-    let acc1 = std.simd.i32x8.splat(0i32)
-    let acc2 = std.simd.i32x8.splat(0i32)
-
-    let i: u64 = 0u64
-    while i < 256u64 {
-        let sa = std.simd.i16x16.min(std.simd.i16x16.max(std.simd.i16x16.load_slice(stm, i), vzero), v255)
-        let sb = std.simd.i16x16.min(std.simd.i16x16.max(std.simd.i16x16.load_slice(stm, 256u64 + i), vzero), v255)
-        let na = std.simd.i16x16.min(std.simd.i16x16.max(std.simd.i16x16.load_slice(ntm, i), vzero), v255)
-        let nb = std.simd.i16x16.min(std.simd.i16x16.max(std.simd.i16x16.load_slice(ntm, 256u64 + i), vzero), v255)
-        let ws = std.simd.i16x16.load_slice(out_w, w_base + i)
-        let wn = std.simd.i16x16.load_slice(out_w, w_base + 256u64 + i)
-        acc0 = std.simd.i32x8.wrapping_add(acc0, std.simd.i16x16.madd(sa * ws, sb))
-        acc1 = std.simd.i32x8.wrapping_add(acc1, std.simd.i16x16.madd(na * wn, nb))
-        if use_cross {
-            let sc = std.simd.i16x16.min(std.simd.i16x16.max(std.simd.i16x16.load_slice(stm, 512u64 + i), vzero), v255)
-            let nc = std.simd.i16x16.min(std.simd.i16x16.max(std.simd.i16x16.load_slice(ntm, 512u64 + i), vzero), v255)
-            let wc = std.simd.i16x16.load_slice(out_w, w_base + 512u64 + i)
-            acc2 = std.simd.i32x8.wrapping_add(acc2, std.simd.i16x16.madd(sc * wc, nc))
-        }
-        i += 16u64
-    }
-
-    std.simd.i32x8.reduce_add(std.simd.i32x8.wrapping_add(std.simd.i32x8.wrapping_add(acc0, acc1), acc2))
-}
-
-// CrimsonNet v9 Hybrid Tri-Gate Wide Evaluator (FT=512 -> 1024 wide dims, zero extra FT clamps!):
-//   [0..256]:   SCReLU(stm[0..256])
-//   [256..512]: SCReLU(ntm[0..256])
-//   [512..640]: Intra-STM Pairwise Bilinear (stm[256..384] * stm[384..512])
-//   [640..768]: Intra-NTM Pairwise Bilinear (ntm[256..384] * ntm[384..512])
-//   [768..1024]: Cross-Perspective Bilinear (stm[256..512] * ntm[256..512], Insight #5)
-@inline(always)
-@overflow(wrap)
-fn wide_trigate_v9_madd(
-    stm: [i16],
-    ntm: [i16],
-    out_w: [i16],
-    w_base: u64,
-    half: u64,
-    use_cross: bool,
-) -> i32 {
-    let vzero = std.simd.i16x16.splat(0i16)
-    let v255 = std.simd.i16x16.splat(255i16)
-    let acc0 = std.simd.i32x8.splat(0i32)
-    let acc1 = std.simd.i32x8.splat(0i32)
-    let acc2 = std.simd.i32x8.splat(0i32)
-    let acc3 = std.simd.i32x8.splat(0i32)
-
-    let i: u64 = 0u64
-    while i < half {
-        let s = std.simd.i16x16.min(std.simd.i16x16.max(std.simd.i16x16.load_slice(stm, i), vzero), v255)
-        let n = std.simd.i16x16.min(std.simd.i16x16.max(std.simd.i16x16.load_slice(ntm, i), vzero), v255)
-        let ws = std.simd.i16x16.load_slice(out_w, w_base + i)
-        let wn = std.simd.i16x16.load_slice(out_w, w_base + half + i)
-        acc0 = std.simd.i32x8.wrapping_add(acc0, std.simd.i16x16.madd(s * ws, s))
-        acc1 = std.simd.i32x8.wrapping_add(acc1, std.simd.i16x16.madd(n * wn, n))
-        i += 16u64
-    }
-
-    let qtr = half >> 1u64
-    let w_pstm = w_base + 2u64 * half
-    let w_pntm = w_pstm + qtr
-    let w_c1 = w_base + 3u64 * half
-    let w_c2 = w_c1 + qtr
-    let k: u64 = 0u64
-    while k < qtr {
-        let s1 = std.simd.i16x16.min(std.simd.i16x16.max(std.simd.i16x16.load_slice(stm, half + k), vzero), v255)
-        let s2 = std.simd.i16x16.min(std.simd.i16x16.max(std.simd.i16x16.load_slice(stm, half + qtr + k), vzero), v255)
-        let n1 = std.simd.i16x16.min(std.simd.i16x16.max(std.simd.i16x16.load_slice(ntm, half + k), vzero), v255)
-        let n2 = std.simd.i16x16.min(std.simd.i16x16.max(std.simd.i16x16.load_slice(ntm, half + qtr + k), vzero), v255)
-        let wps = std.simd.i16x16.load_slice(out_w, w_pstm + k)
-        let wpn = std.simd.i16x16.load_slice(out_w, w_pntm + k)
-        acc2 = std.simd.i32x8.wrapping_add(acc2, std.simd.i16x16.madd(s1 * wps, s2))
-        acc3 = std.simd.i32x8.wrapping_add(acc3, std.simd.i16x16.madd(n1 * wpn, n2))
-        if use_cross {
-            let wc1 = std.simd.i16x16.load_slice(out_w, w_c1 + k)
-            let wc2 = std.simd.i16x16.load_slice(out_w, w_c2 + k)
-            acc0 = std.simd.i32x8.wrapping_add(acc0, std.simd.i16x16.madd(s1 * wc1, n1))
-            acc1 = std.simd.i32x8.wrapping_add(acc1, std.simd.i16x16.madd(s2 * wc2, n2))
-        }
-        k += 16u64
-    }
-
-    std.simd.i32x8.reduce_add(std.simd.i32x8.wrapping_add(
-        std.simd.i32x8.wrapping_add(acc0, acc1),
-        std.simd.i32x8.wrapping_add(acc2, acc3),
-    ))
-}
-
-// The 512-wide case with every slice length known at compile time.
-@inline(always)
-@overflow(wrap)
-fn wide_sq_512(stm_in: [i16], ntm_in: [i16], w_in: [i16], w_base: u64) -> i32 {
-    let stm = stm_in[0u64..512u64]
-    let ntm = ntm_in[0u64..512u64]
-    let w = w_in[w_base..(w_base + 768u64)]
-    let lo = std.simd.i16x16.splat(0i16)
-    let hi = std.simd.i16x16.splat(255i16)
-    let acc0 = std.simd.i32x8.splat(0i32)
-    let acc1 = std.simd.i32x8.splat(0i32)
-    let acc2 = std.simd.i32x8.splat(0i32)
-    let i: u64 = 0u64
-    while i < 256u64 {
-        let s = std.simd.i16x16.min(std.simd.i16x16.max(ld(stm, i), lo), hi)
-        let n = std.simd.i16x16.min(std.simd.i16x16.max(ld(ntm, i), lo), hi)
-        let cs = std.simd.i16x16.min(std.simd.i16x16.max(ld(stm, 256u64 + i), lo), hi)
-        let cn = std.simd.i16x16.min(std.simd.i16x16.max(ld(ntm, 256u64 + i), lo), hi)
-        acc0 = std.simd.i32x8.wrapping_add(acc0, std.simd.i16x16.madd(s * ld(w, i), s))
-        acc1 = std.simd.i32x8.wrapping_add(acc1, std.simd.i16x16.madd(n * ld(w, 256u64 + i), n))
-        acc2 = std.simd.i32x8.wrapping_add(acc2, std.simd.i16x16.madd(cs * ld(w, 512u64 + i), cn))
-        i += 16u64
-    }
-    std.simd.i32x8.reduce_add(std.simd.i32x8.wrapping_add(std.simd.i32x8.wrapping_add(acc0, acc1), acc2))
-}
-
-@inline(always)
-@overflow(wrap)
-fn wide_screlu_cross_madd(
-    stm: [i16],
-    ntm: [i16],
-    out_w: [i16],
-    w_base: u64,
-    half: u64,
-    use_cross: bool,
-) -> i32 {
-    let vzero = std.simd.i16x16.splat(0i16)
-    let v255 = std.simd.i16x16.splat(255i16)
-    let acc0 = std.simd.i32x8.splat(0i32)
-    let acc1 = std.simd.i32x8.splat(0i32)
-
-    let i: u64 = 0u64
-    while i < half {
-        let s = std.simd.i16x16.min(std.simd.i16x16.max(std.simd.i16x16.load_slice(stm, i), vzero), v255)
-        let n = std.simd.i16x16.min(std.simd.i16x16.max(std.simd.i16x16.load_slice(ntm, i), vzero), v255)
-        let ws = std.simd.i16x16.load_slice(out_w, w_base + i)
-        let wn = std.simd.i16x16.load_slice(out_w, w_base + half + i)
-        // s*ws fits in i16 (255 * 127 = 32385 <= 32767); madd multiplies by s and accumulates into i32x8!
-        acc0 = std.simd.i32x8.wrapping_add(acc0, std.simd.i16x16.madd(s * ws, s))
-        acc1 = std.simd.i32x8.wrapping_add(acc1, std.simd.i16x16.madd(n * wn, n))
-        i += 16u64
-    }
-
-    if use_cross {
-        let j: u64 = 0u64
-        while j < half {
-            let s = std.simd.i16x16.min(std.simd.i16x16.max(std.simd.i16x16.load_slice(stm, half + j), vzero), v255)
-            let n = std.simd.i16x16.min(std.simd.i16x16.max(std.simd.i16x16.load_slice(ntm, half + j), vzero), v255)
-            let wc = std.simd.i16x16.load_slice(out_w, w_base + 2u64 * half + j)
-            acc0 = std.simd.i32x8.wrapping_add(acc0, std.simd.i16x16.madd(s * wc, n))
-            j += 16u64
-        }
-    }
-
-    std.simd.i32x8.reduce_add(std.simd.i32x8.wrapping_add(acc0, acc1))
-}
-
-@inline(always)
-@overflow(wrap)
-fn l1_matvec_16_deep(act_stm: [i8], w: [i8], bias: [i32], l1_deep: u64, mut out: [i32; 16]) {
-    let j: u64 = 0u64
-    while j < 16u64 {
-        let acc0 = std.simd.i32x8.splat(0i32)
-        let acc1 = std.simd.i32x8.splat(0i32)
-        let acc2 = std.simd.i32x8.splat(0i32)
-        let acc3 = std.simd.i32x8.splat(0i32)
-        let acc4 = std.simd.i32x8.splat(0i32)
-        let acc5 = std.simd.i32x8.splat(0i32)
-        let acc6 = std.simd.i32x8.splat(0i32)
-        let acc7 = std.simd.i32x8.splat(0i32)
-        let r0 = j * l1_deep
-        let r1 = (j + 1u64) * l1_deep
-        let r2 = (j + 2u64) * l1_deep
-        let r3 = (j + 3u64) * l1_deep
-        let r4 = (j + 4u64) * l1_deep
-        let r5 = (j + 5u64) * l1_deep
-        let r6 = (j + 6u64) * l1_deep
-        let r7 = (j + 7u64) * l1_deep
-        let o: u64 = 0u64
-        while o < l1_deep {
-            let a = std.simd.i8x32.load_slice(act_stm, o)
-            acc0 = std.simd.i8x32.sdot(acc0, a, std.simd.i8x32.load_slice(w, r0 + o))
-            acc1 = std.simd.i8x32.sdot(acc1, a, std.simd.i8x32.load_slice(w, r1 + o))
-            acc2 = std.simd.i8x32.sdot(acc2, a, std.simd.i8x32.load_slice(w, r2 + o))
-            acc3 = std.simd.i8x32.sdot(acc3, a, std.simd.i8x32.load_slice(w, r3 + o))
-            acc4 = std.simd.i8x32.sdot(acc4, a, std.simd.i8x32.load_slice(w, r4 + o))
-            acc5 = std.simd.i8x32.sdot(acc5, a, std.simd.i8x32.load_slice(w, r5 + o))
-            acc6 = std.simd.i8x32.sdot(acc6, a, std.simd.i8x32.load_slice(w, r6 + o))
-            acc7 = std.simd.i8x32.sdot(acc7, a, std.simd.i8x32.load_slice(w, r7 + o))
-            o += 32u64
-        }
-        out[j] = (bias[j] >> 1i32) + std.simd.i32x8.reduce_add(acc0)
-        out[j + 1u64] = (bias[j + 1u64] >> 1i32) + std.simd.i32x8.reduce_add(acc1)
-        out[j + 2u64] = (bias[j + 2u64] >> 1i32) + std.simd.i32x8.reduce_add(acc2)
-        out[j + 3u64] = (bias[j + 3u64] >> 1i32) + std.simd.i32x8.reduce_add(acc3)
-        out[j + 4u64] = (bias[j + 4u64] >> 1i32) + std.simd.i32x8.reduce_add(acc4)
-        out[j + 5u64] = (bias[j + 5u64] >> 1i32) + std.simd.i32x8.reduce_add(acc5)
-        out[j + 6u64] = (bias[j + 6u64] >> 1i32) + std.simd.i32x8.reduce_add(acc6)
-        out[j + 7u64] = (bias[j + 7u64] >> 1i32) + std.simd.i32x8.reduce_add(acc7)
-        j += 8u64
-    }
-}
-
-@inline(always)
-@overflow(wrap)
-fn l1_matvec_32_v5(act_both: [i8], w: [i8], bias: [i32], mut out: [i32; 32]) {
-    let j: u64 = 0u64
-    while j < 32u64 {
-        let acc0 = std.simd.i32x8.splat(0i32)
-        let acc1 = std.simd.i32x8.splat(0i32)
-        let acc2 = std.simd.i32x8.splat(0i32)
-        let acc3 = std.simd.i32x8.splat(0i32)
-        let acc4 = std.simd.i32x8.splat(0i32)
-        let acc5 = std.simd.i32x8.splat(0i32)
-        let acc6 = std.simd.i32x8.splat(0i32)
-        let acc7 = std.simd.i32x8.splat(0i32)
-        let r0 = j * NN_V5_L1_IN
-        let r1 = (j + 1u64) * NN_V5_L1_IN
-        let r2 = (j + 2u64) * NN_V5_L1_IN
-        let r3 = (j + 3u64) * NN_V5_L1_IN
-        let r4 = (j + 4u64) * NN_V5_L1_IN
-        let r5 = (j + 5u64) * NN_V5_L1_IN
-        let r6 = (j + 6u64) * NN_V5_L1_IN
-        let r7 = (j + 7u64) * NN_V5_L1_IN
-        let o: u64 = 0u64
-        while o < NN_V5_L1_IN {
-            let a = std.simd.i8x32.load_slice(act_both, o)
-            acc0 = std.simd.i8x32.sdot(acc0, a, std.simd.i8x32.load_slice(w, r0 + o))
-            acc1 = std.simd.i8x32.sdot(acc1, a, std.simd.i8x32.load_slice(w, r1 + o))
-            acc2 = std.simd.i8x32.sdot(acc2, a, std.simd.i8x32.load_slice(w, r2 + o))
-            acc3 = std.simd.i8x32.sdot(acc3, a, std.simd.i8x32.load_slice(w, r3 + o))
-            acc4 = std.simd.i8x32.sdot(acc4, a, std.simd.i8x32.load_slice(w, r4 + o))
-            acc5 = std.simd.i8x32.sdot(acc5, a, std.simd.i8x32.load_slice(w, r5 + o))
-            acc6 = std.simd.i8x32.sdot(acc6, a, std.simd.i8x32.load_slice(w, r6 + o))
-            acc7 = std.simd.i8x32.sdot(acc7, a, std.simd.i8x32.load_slice(w, r7 + o))
-            o += 32u64
-        }
-        out[j] = (bias[j] >> 1i32) + std.simd.i32x8.reduce_add(acc0)
-        out[j + 1u64] = (bias[j + 1u64] >> 1i32) + std.simd.i32x8.reduce_add(acc1)
-        out[j + 2u64] = (bias[j + 2u64] >> 1i32) + std.simd.i32x8.reduce_add(acc2)
-        out[j + 3u64] = (bias[j + 3u64] >> 1i32) + std.simd.i32x8.reduce_add(acc3)
-        out[j + 4u64] = (bias[j + 4u64] >> 1i32) + std.simd.i32x8.reduce_add(acc4)
-        out[j + 5u64] = (bias[j + 5u64] >> 1i32) + std.simd.i32x8.reduce_add(acc5)
-        out[j + 6u64] = (bias[j + 6u64] >> 1i32) + std.simd.i32x8.reduce_add(acc6)
-        out[j + 7u64] = (bias[j + 7u64] >> 1i32) + std.simd.i32x8.reduce_add(acc7)
-        j += 8u64
-    }
-}
-
-@inline(always)
-@overflow(wrap)
-fn l2_matvec_32_v5(z1_sq: [i8], w: [i8], bias: [i32], mut out: [i32; 32]) {
-    let v_in = std.simd.i8x32.load_slice(z1_sq, 0u64)
-    let vzero = std.simd.i32x8.splat(0i32)
-    let j: u64 = 0u64
-    while j < 32u64 {
-        let a0 = std.simd.i8x32.sdot(vzero, v_in, std.simd.i8x32.load_slice(w, j * 32u64))
-        let a1 = std.simd.i8x32.sdot(vzero, v_in, std.simd.i8x32.load_slice(w, (j + 1u64) * 32u64))
-        let a2 = std.simd.i8x32.sdot(vzero, v_in, std.simd.i8x32.load_slice(w, (j + 2u64) * 32u64))
-        let a3 = std.simd.i8x32.sdot(vzero, v_in, std.simd.i8x32.load_slice(w, (j + 3u64) * 32u64))
-        out[j] = bias[j] + std.simd.i32x8.reduce_add(a0)
-        out[j + 1u64] = bias[j + 1u64] + std.simd.i32x8.reduce_add(a1)
-        out[j + 2u64] = bias[j + 2u64] + std.simd.i32x8.reduce_add(a2)
-        out[j + 3u64] = bias[j + 3u64] + std.simd.i32x8.reduce_add(a3)
-        j += 4u64
-    }
-}
+// ---------------------------------------------------------------------------------------------------------------------
+// Evaluation
 
 // The direct value of the 96 tactical bits: a weight each, picked by mask instead of by walking over the set bits.
 @inline(always)
@@ -1593,7 +899,7 @@ fn wide_sums(stm: [i16], ntm: [i16], w_in: [i16], w_base: u64) -> i32 {
 // switches older versions need. Same answers as nnue_evaluate, bit for bit.
 @inline(never)
 @overflow(wrap)
-pub fn evaluate_plain(
+pub fn evaluate_net(
     net: CrimsonNet,
     acc_w: [i16],
     acc_b: [i16],
@@ -1601,39 +907,38 @@ pub fn evaluate_plain(
     att: AttackTables,
     tm: (u64, u64),
     sets: [u64; 12],
-    more: bool,
-    near: i32,
-    gap_mid: i32,
-    gap_top: i32,
-) -> EvalOutput {
+    want: u64,
+    near: i32,       // with gap > 0 the quick answer is final when it is further than that from here
+    gap: i32,
+) -> i32 {
     let white = b.side == WHITE
     let stm = (if white { acc_w } else { acc_b })[0u64..512u64]
     let ntm = (if white { acc_b } else { acc_w })[0u64..512u64]
     let pieces = b.occ[2].popcount()
     let bucket = if pieces <= 2u64 { 0u64 } else { std.num.min<u64>((pieces - 2u64) / 4u64, 7u64) }
     // Activations are at half scale, so their products are at a quarter.
-    let raw = (wide_sums(stm, ntm, net.out_w.view_of(), bucket * 768u64) * 4i32) / 255i32 + net.out_b[bucket] + (tension_sum(net.tension_val_w.view_of(), bucket, tm) << 6i32)
+    let raw = (wide_sums(stm, ntm, net.out_w.view_of(), bucket * 768u64) * 4i32) / 255i32 + net.out_b[bucket] + (tension_sum(net.tension_w.view_of(), bucket, tm) << 6i32)
     let quick = (raw * 400i32) / 16320i32
     let low = -SCORE_MATE_IN_MAX + 200i32
     let high = SCORE_MATE_IN_MAX - 200i32
-    if !more || (gap_mid > 0i32 && (quick - near > gap_mid || near - quick > gap_mid)) {
+    if want == EV_QUICK || (gap > 0i32 && (quick - near > gap || near - quick > gap)) {
         let q = std.num.clamp<i32>(quick, low, high)
-        return EvalOutput { score: if net.grid.loaded { q & -2i32 } else { q }, volatility: 60i32, extra: 0i32 }
+        return if net.grid.loaded { q & -2i32 } else { q }
     }
 
     // 16 neurons over the mover's first 256 activations and the tactical bits.
     let act: [u8; 512] = [0u8; 512]
-    pack_half(mut act, 0u64, stm[0u64..256u64])
-    let lw = net.l1_packed.view_of()[0u64..4096u64]
-    let tw = net.tension_l2_w.view_of()[0u64..1536u64]
+    pack256(mut act, 0u64, stm[0u64..256u64])
+    let lw = net.mid_w.view_of()[0u64..4096u64]
+    let tw = net.mid_tension_w.view_of()[0u64..1536u64]
     let ts = std.simd.i16x16.splat(0i16)
     let m0 = tm.0
     while m0 != 0u64 { ts = std.simd.i16x16.wrapping_add(ts, ld(tw, (pop_lsb(mut m0) & 63u64) * 16u64)) }
     let m1 = tm.1
     while m1 != 0u64 { ts = std.simd.i16x16.wrapping_add(ts, ld(tw, 768u64 + pop_lsb(mut m1) * 16u64)) }
     let ta = std.simd.i16x16.to_array(ts)
-    let bias = net.l1_b.view_of()[0u64..16u64]
-    let dv = net.deep_val_w.view_of()[(bucket * 16u64)..(bucket * 16u64 + 16u64)]
+    let bias = net.mid_b.view_of()[0u64..16u64]
+    let dv = net.mid_out.view_of()[(bucket * 16u64)..(bucket * 16u64 + 16u64)]
     let z0 = hidden8(sums8(act, lw[0u64..2048u64], 8u64), bias, ta, 0u64)
     let z1 = hidden8(sums8(act, lw[2048u64..4096u64], 8u64), bias, ta, 8u64)
     let deep_sum = std.simd.i32x8.reduce_add(std.simd.i32x8.wrapping_add(
@@ -1642,15 +947,14 @@ pub fn evaluate_plain(
     ))
     let deep = (deep_sum * 400i32) / 32640i32
 
-    if !net.grid.loaded { return EvalOutput { score: std.num.clamp<i32>(quick + deep, low, high), volatility: 60i32, extra: 0i32 } }
-    let off = quick + deep - near
-    if gap_top != 0i32 && (off > gap_top || -off > gap_top) {
-        return EvalOutput { score: std.num.clamp<i32>(quick + deep, low, high) & -2i32, volatility: 60i32, extra: 0i32 }
+    if !net.grid.loaded { return std.num.clamp<i32>(quick + deep, low, high) }
+    if want == EV_MIDDLE {
+        return std.num.clamp<i32>(quick + deep, low, high) & -2i32
     }
-    pack_half(mut act, 256u64, ntm[0u64..256u64])
+    pack256(mut act, 256u64, ntm[0u64..256u64])
     deep += grid_evaluate(net.grid, b, att, sets, act, z0, z1, bucket)
     // The lowest bit says that the attack layer was asked, so the hash table remembers it.
-    EvalOutput { score: std.num.clamp<i32>(quick + deep, low, high) | 1i32, volatility: 60i32, extra: deep }
+    std.num.clamp<i32>(quick + deep, low, high) | 1i32
 }
 
 // Bias, activations and tactical bits together, scaled and clipped to 0..127.
@@ -1663,294 +967,12 @@ fn hidden8(sum: simd<i32, 8>, bias: [i32], ta: [i16; 16], at: u64) -> simd<i32, 
     std.simd.i32x8.clamp(std.simd.i32x8.wrapping_add(v, std.simd.i32x8.splat(32i32)) >> std.simd.i32x8.splat(6i32), 0i32, 127i32)
 }
 
-@overflow(wrap)
-pub fn nnue_evaluate(
-    net: CrimsonNet,
-    acc_w: [i16],
-    acc_b: [i16],
-    b: Board,
-    att: AttackTables,
-    tm: (u64, u64),
-    sets: [u64; 12],
-    flags: InsightFlags,
-    online_w: [f32],
-    mut z2_out: [f32],
-    need_aux: bool,
-    near: i32,       // where the search window lies, in raw network units
-    gap_mid: i32,    // stop at the quick output when it is further than this from the window (0 = never stop)
-    gap_top: i32,    // the same for the attack layer (negative = never ask it)
-) -> EvalOutput {
-    let stm = if b.side == WHITE { acc_w } else { acc_b }
-    let ntm = if b.side == WHITE { acc_b } else { acc_w }
-
-    let piece_cnt = b.occ[2].popcount()
-    let out_bucket = if piece_cnt <= 2u64 { 0u64 } else { std.num.min<u64>((piece_cnt - 2u64) / 4u64, 7u64) }
-    if net.version == 10u32 {
-        return EvalOutput {
-            score: std.num.clamp<i32>(deep_evaluate(net.deep, stm, ntm, out_bucket, tm.0, tm.1), -SCORE_MATE_IN_MAX + 200i32, SCORE_MATE_IN_MAX - 200i32),
-            volatility: 60i32,
-            extra: 0i32,
-        }
-    }
-    let half = net.ft_out >> 1u64
-    let l1_wide = if net.version == 9u32 { half * 4u64 } else if net.version == 7u32 { 768u64 } else { half * 3u64 }
-
-    // 1. Wide SCReLU / Tri-Bilinear / Tri-Gate + Insight #5 Cross-Perspective Bilinear Value in pure i16x16.madd
-    let wide_raw = if net.version == 9u32 {
-        wide_trigate_v9_madd(stm, ntm, net.out_w.view_of(), out_bucket * l1_wide, half, flags.use_cross_bilinear)
-    } else if net.version == 7u32 {
-        wide_tribilinear_madd(stm, ntm, net.out_w.view_of(), out_bucket * 768u64, flags.use_cross_bilinear)
-    } else if half == 256u64 && flags.use_cross_bilinear {
-        wide_sq_512(stm, ntm, net.out_w.view_of(), out_bucket * 768u64)
-    } else {
-        wide_screlu_cross_madd(stm, ntm, net.out_w.view_of(), out_bucket * l1_wide, half, flags.use_cross_bilinear)
-    }
-    let val_scaled = (wide_raw / 255i32) + net.out_b[out_bucket]
-
-    // 2. Insight #1: Bitboard-Derived Tactical Tension direct value contribution
-    let t_m0: u64 = 0u64
-    let t_m1: u64 = 0u64
-    if flags.use_tension {
-        t_m0 = tm.0
-        t_m1 = tm.1
-        let tvw = net.tension_val_w.view_of()
-        let tv_base = out_bucket * NN_TENSION_IN
-        let t_sum: i32 = 0i32
-        let m0 = t_m0
-        while m0 != 0u64 {
-            t_sum += tvw[tv_base + pop_lsb(mut m0)].to_i32()
-        }
-        let tv_base1 = tv_base + 48u64
-        let m1 = t_m1
-        while m1 != 0u64 {
-            t_sum += tvw[tv_base1 + pop_lsb(mut m1)].to_i32()
-        }
-        val_scaled += t_sum << 6i32
-    }
-
-    let raw_cp = (val_scaled * 400i32) / 16320i32
-
-    // The quick output is enough for quiescence, and wherever it lands far from the window.
-    if !need_aux || (gap_mid > 0i32 && (raw_cp - near > gap_mid || near - raw_cp > gap_mid)) {
-        let q = std.num.clamp<i32>(raw_cp, -SCORE_MATE_IN_MAX + 200i32, SCORE_MATE_IN_MAX - 200i32)
-        return EvalOutput {
-            score: if net.grid.loaded { q & -2i32 } else { q },
-            volatility: 60i32,
-            extra: 0i32,
-        }
-    }
-
-    // 3a. CrimsonNet v5: Asymmetric Dual-Depth + Dual-Perspective 2-Layer SCReLU Deep Residual Trunk!
-    if net.version == 5u32 {
-        let act_both: [i8; 512] = [0i8; 512]
-        let vzero = std.simd.i16x16.splat(0i16)
-        let v255 = std.simd.i16x16.splat(255i16)
-        let idx: u64 = 0u64
-        while idx < NN_HALF {
-            let vs = std.simd.i16x16.min(std.simd.i16x16.max(std.simd.i16x16.load_slice(stm, idx), vzero), v255)
-            let vn = std.simd.i16x16.min(std.simd.i16x16.max(std.simd.i16x16.load_slice(ntm, idx), vzero), v255)
-            let sa = std.simd.i16x16.to_array(vs)
-            let na = std.simd.i16x16.to_array(vn)
-            for k in 0..16u64 {
-                act_both[idx + k] = (sa[k] >> 1i16).to_i8()
-                act_both[NN_HALF + idx + k] = (na[k] >> 1i16).to_i8()
-            }
-            idx += 16u64
-        }
-
-        let z1_pre: [i32; 32] = [0i32; 32]
-        l1_matvec_32_v5(act_both, net.l1_w.view_of(), net.l1_b.view_of(), mut z1_pre)
-
-        if flags.use_tension && ((t_m0 | t_m1) != 0u64) {
-            let tw = net.tension_l2_w.view_of()
-            let tsum0 = std.simd.i16x16.splat(0i16)
-            let tsum1 = std.simd.i16x16.splat(0i16)
-            let m0 = t_m0
-            while m0 != 0u64 {
-                let row = pop_lsb(mut m0) * 32u64
-                tsum0 = std.simd.i16x16.wrapping_add(tsum0, std.simd.i16x16.load_slice(tw, row))
-                tsum1 = std.simd.i16x16.wrapping_add(tsum1, std.simd.i16x16.load_slice(tw, row + 16u64))
-            }
-            let m1 = t_m1
-            while m1 != 0u64 {
-                let row = (48u64 + pop_lsb(mut m1)) * 32u64
-                tsum0 = std.simd.i16x16.wrapping_add(tsum0, std.simd.i16x16.load_slice(tw, row))
-                tsum1 = std.simd.i16x16.wrapping_add(tsum1, std.simd.i16x16.load_slice(tw, row + 16u64))
-            }
-            let ta0 = std.simd.i16x16.to_array(tsum0)
-            let ta1 = std.simd.i16x16.to_array(tsum1)
-            for j in 0..16u64 {
-                z1_pre[j] += ta0[j].to_i32() << 5i32
-                z1_pre[16u64 + j] += ta1[j].to_i32() << 5i32
-            }
-        }
-
-        // Layer 1 SCReLU activation: c1 in [0, 127], z1_sq = (c1 * c1 + 63) / 127 in [0, 127]
-        let z1_sq: [i8; 32] = [0i8; 32]
-        for j in 0..32u64 {
-            let v = (z1_pre[j] + 32i32) >> 6i32
-            let c1 = if v <= 0i32 { 0i32 } else if v >= 127i32 { 127i32 } else { v }
-            z1_sq[j] = ((c1 * c1 + 63i32) / 127i32).to_i8()
-        }
-
-        // Layer 2: 32 -> 32 in 32 single-instruction i8x32.sdot ops!
-        let z2_pre: [i32; 32] = [0i32; 32]
-        l2_matvec_32_v5(z1_sq, net.l2_w.view_of(), net.l2_b.view_of(), mut z2_pre)
-
-        let z2: [i32; 32] = [0i32; 32]
-        let dvw = net.deep_val_w.view_of()
-        let dv_base = out_bucket * 64u64
-        let deep_sum: i32 = 0i32
-        let acc_f: f32 = 0.0f32
-        for j in 0..32u64 {
-            let v = (z2_pre[j] + 32i32) >> 6i32
-            let c2 = if v <= 0i32 { 0i32 } else if v >= 127i32 { 127i32 } else { v }
-            z2[j] = c2
-            deep_sum += z1_sq[j].to_i32() * dvw[dv_base + j].to_i32() + c2 * dvw[dv_base + 32u64 + j].to_i32()
-            let zf = c2.to_f32() * (1.0f32 / 127.0f32)
-            z2_out[j] = zf
-            if flags.use_online_adapt {
-                acc_f += online_w[j] * zf
-            }
-        }
-
-        let deep_cp = (deep_sum * 400i32) / 32512i32
-        let online_adj = if flags.use_online_adapt {
-            std.num.clamp<i32>(acc_f.to_i32(), -120i32, 120i32)
-        } else {
-            0i32
-        }
-
-        let vol_cp: i32 = 60i32
-        if flags.use_volatility {
-            let vw = net.vol_w.view_of()
-            let vsum: i32 = net.vol_b
-            for j in 0..32u64 {
-                vsum += z2[j] * vw[j].to_i32()
-            }
-            vol_cp = std.num.clamp<i32>((vsum * 100i32) / 32512i32, 15i32, 260i32)
-        }
-
-        return EvalOutput {
-            score: std.num.clamp<i32>(raw_cp + deep_cp + online_adj, -SCORE_MATE_IN_MAX + 200i32, SCORE_MATE_IN_MAX - 200i32),
-            volatility: vol_cp,
-            extra: 0i32,
-        }
-    }
-
-    // 3b. CrimsonNet v2/v4/v6/v7/v8/v9 Main-search Auxiliary L2 (16 neurons): spatial (+ Dual-Persp NTM in v9!) + Tension
-    let is_v9 = net.version == 9u32
-    let l1_deep = if is_v9 { half * 2u64 } else if net.version == 7u32 { 256u64 } else { half }
-    let packed = !net.l1_packed.is_empty()
-    let act: [u8; 512] = [0u8; 512]
-    let act_stm: [i8; 512] = [0i8; 512]
-    let vzero = std.simd.i16x16.splat(0i16)
-    let v255 = std.simd.i16x16.splat(255i16)
-    let stm_span = if packed { 0u64 } else if is_v9 { half } else { l1_deep }
-    let idx: u64 = 0u64
-    while idx < stm_span {
-        let vs = std.simd.i16x16.min(std.simd.i16x16.max(std.simd.i16x16.load_slice(stm, idx), vzero), v255)
-        let sa = std.simd.i16x16.to_array(vs)
-        for k in 0..16u64 {
-            act_stm[idx + k] = (sa[k] >> 1i16).to_i8()
-        }
-        if is_v9 {
-            let vn = std.simd.i16x16.min(std.simd.i16x16.max(std.simd.i16x16.load_slice(ntm, idx), vzero), v255)
-            let na = std.simd.i16x16.to_array(vn)
-            for k in 0..16u64 {
-                act_stm[half + idx + k] = (na[k] >> 1i16).to_i8()
-            }
-        }
-        idx += 16u64
-    }
-
-    let z2_pre: [i32; 16] = [0i32; 16]
-    if packed {
-        pack256(mut act, 0u64, stm[0u64..256u64])
-        let lw = net.l1_packed.view_of()
-        let s0 = sums8(act, lw[0u64..2048u64], 8u64)
-        let s1 = sums8(act, lw[2048u64..4096u64], 8u64)
-        for j in 0..8u64 {
-            z2_pre[j] = (net.l1_b[j] >> 1i32) + std.simd.i32x8.lane(s0, j)
-            z2_pre[j + 8u64] = (net.l1_b[j + 8u64] >> 1i32) + std.simd.i32x8.lane(s1, j)
-        }
-    } else {
-        l1_matvec_16_deep(act_stm, net.l1_w.view_of(), net.l1_b.view_of(), l1_deep, mut z2_pre)
-    }
-
-    if flags.use_tension && ((t_m0 | t_m1) != 0u64) {
-        let tw = net.tension_l2_w.view_of()
-        let tsum = std.simd.i16x16.splat(0i16)
-        let m0 = t_m0
-        while m0 != 0u64 {
-            tsum = std.simd.i16x16.wrapping_add(tsum, std.simd.i16x16.load_slice(tw, pop_lsb(mut m0) * 16u64))
-        }
-        let m1 = t_m1
-        while m1 != 0u64 {
-            tsum = std.simd.i16x16.wrapping_add(tsum, std.simd.i16x16.load_slice(tw, (48u64 + pop_lsb(mut m1)) * 16u64))
-        }
-        let ta = std.simd.i16x16.to_array(tsum)
-        for j in 0..16u64 {
-            z2_pre[j] += ta[j].to_i32() << 5i32
-        }
-    }
-
-    let z2: [i32; 16] = [0i32; 16]
-    let online_adj: i32 = 0i32
-    let acc_f: f32 = 0.0f32
-    let dvw = net.deep_val_w.view_of()
-    let dv_base = out_bucket * NN_L2
-    let deep_sum: i32 = 0i32
-    for j in 0..16u64 {
-        let v = (z2_pre[j] + 32i32) >> 6i32
-        let c = if v <= 0i32 { 0i32 } else if v >= 127i32 { 127i32 } else { v }
-        z2[j] = c
-        deep_sum += c * dvw[dv_base + j].to_i32()
-        let zf = c.to_f32() * (1.0f32 / 127.5f32)
-        z2_out[j] = zf
-        if flags.use_online_adapt {
-            acc_f += online_w[j] * zf
-        }
-    }
-    let deep_cp = (deep_sum * 400i32) / 32640i32
-    let asked = false
-    if net.grid.loaded {
-        let off = raw_cp + deep_cp - near
-        if gap_top == 0i32 || (off <= gap_top && -off <= gap_top) {
-            pack256(mut act, 256u64, ntm[0u64..256u64])
-            deep_cp += grid_evaluate(net.grid, b, att, sets, act, std.simd.i32x8.load_slice(z2, 0u64), std.simd.i32x8.load_slice(z2, 8u64), out_bucket)
-            asked = true
-        }
-    }
-    if flags.use_online_adapt {
-        online_adj = std.num.clamp<i32>(acc_f.to_i32(), -120i32, 120i32)
-    }
-
-    let vol_cp: i32 = 60i32
-    if flags.use_volatility {
-        let vw = net.vol_w.view_of()
-        let vsum: i32 = net.vol_b
-        for j in 0..16u64 {
-            vsum += z2[j] * vw[j].to_i32()
-        }
-        vol_cp = std.num.clamp<i32>((vsum * 100i32) / 32640i32, 15i32, 260i32)
-    }
-
-    // With an attack layer the lowest bit of a score says whether that layer was asked, so the hash table remembers it.
-    let full = std.num.clamp<i32>(raw_cp + deep_cp + online_adj, -SCORE_MATE_IN_MAX + 200i32, SCORE_MATE_IN_MAX - 200i32)
-    EvalOutput {
-        score: if !net.grid.loaded { full } else if asked { full | 1i32 } else { full & -2i32 },
-        volatility: vol_cp,
-        extra: if asked { deep_cp } else { 0i32 },
-    }
-}
-
 // What is the right to move worth here? Ask the network about the same position with the other side to move and add the
 // two answers. Each is from its own mover's viewpoint, so everything cancels except the value of the tempo.
 // Both answers read the same accumulators, and (s*s + n*n) * (w0 + w1) + 2 * s*n * w2 gives their sum in one pass.
 @overflow(wrap)
-pub fn nnue_tempo(net: CrimsonNet, stm_in: [i16], ntm_in: [i16], b: Board, tm: (u64, u64)) -> i32 {
-    if !net.plain { return 0i32 }
+pub fn net_tempo(net: CrimsonNet, stm_in: [i16], ntm_in: [i16], b: Board, tm: (u64, u64)) -> i32 {
+    if !net.loaded { return 0i32 }
     let piece_cnt = b.occ[2].popcount()
     let out_bucket = if piece_cnt <= 2u64 { 0u64 } else { std.num.min<u64>((piece_cnt - 2u64) / 4u64, 7u64) }
     let base = out_bucket * 768u64
@@ -1977,8 +999,8 @@ pub fn nnue_tempo(net: CrimsonNet, stm_in: [i16], ntm_in: [i16], b: Board, tm: (
     }
     let cross = std.simd.i32x8.reduce_add(acc2)
     let wide = std.simd.i32x8.reduce_add(std.simd.i32x8.wrapping_add(acc0, acc1)) + 2i32 * cross
-    let tvw = net.tension_val_w.view_of()
-    let tv = out_bucket * NN_TENSION_IN
+    let tvw = net.tension_w.view_of()
+    let tv = out_bucket * TENSION
     let t_sum: i32 = 0i32
     let m0 = tm.0
     while m0 != 0u64 {
@@ -1993,176 +1015,46 @@ pub fn nnue_tempo(net: CrimsonNet, stm_in: [i16], ntm_in: [i16], b: Board, tm: (
     (((wide * 4i32) / 255i32 + 2i32 * net.out_b[out_bucket] + (t_sum << 6i32)) * 400i32) / 16320i32
 }
 
-@overflow(wrap)
-pub fn nnue_compute_policy(
-    net: CrimsonNet,
-    z2_norm: [f32],
-    mut out_from: [i16],
-    mut out_to: [i16],
-    mut out_u: [i16],
-    mut out_v: [i16],
-) {
-    let pfb = net.pol_from_b.view_of()
-    let ptb = net.pol_to_b.view_of()
-    let pfw = net.pol_from_w.view_of()
-    let ptw = net.pol_to_w.view_of()
-    let dim = net.l2_dim
-    let scale_f: f32 = if net.version == 5u32 { 127.0f32 } else { 127.5f32 }
-
-    let acts: [i32; 32] = [0i32; 32]
-    for j in 0..dim {
-        acts[j] = (z2_norm[j] * scale_f).to_i32()
-    }
-
-    let uf: [i32; 64] = [0i32; 64]
-    let vt: [i32; 64] = [0i32; 64]
-    let sq: u64 = 0u64
-    while sq < 64u64 {
-        std.simd.i32x8.store_slice(std.simd.i32x8.load_slice(pfb, sq), mut uf, sq)
-        std.simd.i32x8.store_slice(std.simd.i32x8.load_slice(ptb, sq), mut vt, sq)
-        sq += 8u64
-    }
-
-    for j in 0..dim {
-        let a = acts[j]
-        if a <= 0i32 { continue }
-        let va = std.simd.i32x8.splat(a)
-        let row = j * 64u64
-        let k: u64 = 0u64
-        while k < 64u64 {
-            let cur_u = std.simd.i32x8.load_slice(uf, k)
-            let cur_v = std.simd.i32x8.load_slice(vt, k)
-            let wu = std.simd.i32x8.load_slice(pfw, row + k)
-            let wv = std.simd.i32x8.load_slice(ptw, row + k)
-            std.simd.i32x8.store_slice(std.simd.i32x8.wrapping_add(cur_u, va * wu), mut uf, k)
-            std.simd.i32x8.store_slice(std.simd.i32x8.wrapping_add(cur_v, va * wv), mut vt, k)
-            k += 8u64
-        }
-    }
-
-    for s in 0..64u64 {
-        out_from[s] = (uf[s] >> 7i32).to_i16()
-        out_to[s] = (vt[s] >> 7i32).to_i16()
-    }
-
-    if net.has_pol_r4 {
-        let pub_b = net.pol_u_b.view_of()
-        let pvb_b = net.pol_v_b.view_of()
-        let puw = net.pol_u_w.view_of()
-        let pvw = net.pol_v_w.view_of()
-        let u4: [i32; 256] = [0i32; 256]
-        let v4: [i32; 256] = [0i32; 256]
-        let c: u64 = 0u64
-        while c < 256u64 {
-            std.simd.i32x8.store_slice(std.simd.i32x8.load_slice(pub_b, c), mut u4, c)
-            std.simd.i32x8.store_slice(std.simd.i32x8.load_slice(pvb_b, c), mut v4, c)
-            c += 8u64
-        }
-        for j in 0..dim {
-            let a = acts[j]
-            if a <= 0i32 { continue }
-            let va = std.simd.i32x8.splat(a)
-            let row = j * 256u64
-            let k: u64 = 0u64
-            while k < 256u64 {
-                let cur_u = std.simd.i32x8.load_slice(u4, k)
-                let cur_v = std.simd.i32x8.load_slice(v4, k)
-                let wu = std.simd.i32x8.load_slice(puw, row + k)
-                let wv = std.simd.i32x8.load_slice(pvw, row + k)
-                std.simd.i32x8.store_slice(std.simd.i32x8.wrapping_add(cur_u, va * wu), mut u4, k)
-                std.simd.i32x8.store_slice(std.simd.i32x8.wrapping_add(cur_v, va * wv), mut v4, k)
-                k += 8u64
-            }
-        }
-        for k in 0..256u64 {
-            out_u[k] = (u4[k] >> 7i32).to_i16()
-            out_v[k] = (v4[k] >> 7i32).to_i16()
-        }
-    }
-}
-
-test "incremental accumulator matches full refresh bit-for-bit" {
+test "running sums match a full recount after every move" {
     let z = Zobrist.init()
     let att = AttackTables.init()
-    let ft_w = Vec.with_capacity<i16>(NN_FT_IN * NN_FT_OUT)
     let seed: u64 = 0x123456789abcdef0u64
-    for _ in 0..(NN_FT_IN * NN_FT_OUT) {
-        ft_w.push(((splitmix64(mut seed) & 511u64).to_i32() - 256i32).to_i16())
-    }
-    let ft_b = Vec.filled<i16>(NN_FT_OUT, 17i16)
-    let net = CrimsonNet {
-        loaded: true,
-        version: 4u32,
-        ft_buckets: NN_FT_BUCKETS,
-        ft_out: NN_FT_OUT,
-        l2_dim: NN_L2,
-        has_pol_r4: false,
-        ft_w,
-        ft_b,
-        ft_h: Vec.new<i8>(),
-        out_w: Vec.filled<i16>(NN_OUT_BUCKETS * NN_L1_IN, 0i16),
-        out_b: Vec.filled<i32>(NN_OUT_BUCKETS, 0i32),
-        tension_val_w: Vec.filled<i16>(NN_OUT_BUCKETS * NN_TENSION_IN, 0i16),
-        l1_w: Vec.filled<i8>(NN_L2 * NN_L1_DEEP, 0i8),
-        plain: false,
-        l1_packed: Vec.new<i8>(),
-        l1_b: Vec.filled<i32>(NN_L2, 0i32),
-        tension_l2_w: Vec.filled<i16>(NN_TENSION_IN * NN_L2, 0i16),
-        l2_w: Vec.new<i8>(),
-        l2_b: Vec.new<i32>(),
-        deep_val_w: Vec.filled<i16>(NN_OUT_BUCKETS * NN_L2, 0i16),
-        vol_w: Vec.filled<i16>(NN_L2, 0i16),
-        vol_b: 0i32,
-        pol_from_w: Vec.filled<i32>(NN_L2 * 64u64, 0i32),
-        pol_from_b: Vec.filled<i32>(64u64, 0i32),
-        pol_to_w: Vec.filled<i32>(NN_L2 * 64u64, 0i32),
-        pol_to_b: Vec.filled<i32>(64u64, 0i32),
-        pol_u_w: Vec.new<i32>(),
-        pol_u_b: Vec.new<i32>(),
-        pol_v_w: Vec.new<i32>(),
-        pol_v_b: Vec.new<i32>(),
-        deep: DeepHead.empty(),
-        grid: GridNet.empty(),
-        tiny: TinyNet.empty(),
-    }
+    let net = CrimsonNet.empty()
+    let ft_w = Vec.with_capacity<i8>(FT_ROWS * ACC_W)
+    for _ in 0..(FT_ROWS * ACC_W) { ft_w.push(((splitmix64(mut seed) & 255u64).to_i32() - 128i32).to_i8()) }
+    net.ft_w = ft_w
+    net.ft_b = Vec.filled<i16>(ACC_W, 17i16)
 
     let b = Board.from_fen("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1", z)
     let st = AccStack.new()
     acc_reset_root(mut st, net, b)
     let ml = MoveList.new()
+    let ml2 = MoveList.new()
+    let fresh = AccStack.new()
     gen_legal_moves(b, att, false, mut ml)
-
-    let ref_w: [i16; 512] = [0i16; 512]
-    let ref_b: [i16; 512] = [0i16; 512]
-
     for i in 0..ml.len {
-        let m = ml.moves[i]
-        acc_record_move(mut st, 0u64, b, m, net.ft_buckets)
-        let u1 = b.do_move(m, z)
+        acc_record_move(mut st, 0u64, b, ml.moves[i])
+        let u1 = b.do_move(ml.moves[i], z)
         acc_ensure(mut st, net, b, 1u64)
-
-        acc_refresh_persp(net, b, WHITE, mut ref_w)
-        acc_refresh_persp(net, b, BLACK, mut ref_b)
-        for j in 0..NN_FT_OUT {
-            assert st.white[NN_MAX_FT_OUT + j] == ref_w[j]
-            assert st.black[NN_MAX_FT_OUT + j] == ref_b[j]
+        fresh.clear_finny()
+        acc_reset_root(mut fresh, net, b)
+        for j in 0..ACC_W {
+            assert st.white[ACC_W + j] == fresh.white[j]
+            assert st.black[ACC_W + j] == fresh.black[j]
         }
-
-        let ml2 = MoveList.new()
         gen_legal_moves(b, att, false, mut ml2)
-        if ml2.len > 0u64 {
-            let m2 = ml2.moves[0]
-            acc_record_move(mut st, 1u64, b, m2, net.ft_buckets)
-            let u2 = b.do_move(m2, z)
+        for k in 0..std.num.min<u64>(ml2.len, 12u64) {
+            acc_record_move(mut st, 1u64, b, ml2.moves[k])
+            let u2 = b.do_move(ml2.moves[k], z)
             acc_ensure(mut st, net, b, 2u64)
-            acc_refresh_persp(net, b, WHITE, mut ref_w)
-            acc_refresh_persp(net, b, BLACK, mut ref_b)
-            for j in 0..NN_FT_OUT {
-                assert st.white[2u64 * NN_MAX_FT_OUT + j] == ref_w[j]
-                assert st.black[2u64 * NN_MAX_FT_OUT + j] == ref_b[j]
+            fresh.clear_finny()
+            acc_reset_root(mut fresh, net, b)
+            for j in 0..ACC_W {
+                assert st.white[2u64 * ACC_W + j] == fresh.white[j]
+                assert st.black[2u64 * ACC_W + j] == fresh.black[j]
             }
-            b.undo_move(m2, u2)
+            b.undo_move(ml2.moves[k], u2)
         }
-        b.undo_move(m, u1)
+        b.undo_move(ml.moves[i], u1)
     }
 }
