@@ -49,7 +49,7 @@ pub fn SearchLimits.nodes(n: u64) -> SearchLimits {
 // How much of the clock one move may use: (aim, ceiling). Units are whatever the clock counts: milliseconds in a real
 // game, nodes in the laboratory, where games under a clock stay repeatable and do not care how busy the machine is.
 @overflow(wrap)
-pub fn allot(prm: [i32; 133], avail: u64, inc: u64, movestogo: u64) -> (u64, u64) {
+pub fn allot(prm: [i32; 135], avail: u64, inc: u64, movestogo: u64) -> (u64, u64) {
     let base = (if movestogo > 0u64 { avail / (movestogo + 1u64) } else { (avail * 10u64) / prm[P_TM_DIV].to_u64() }) + (inc * prm[P_TM_INC].to_u64()) / 100u64
     let soft = std.num.min<u64>(base, avail / 3u64 + 1u64)
     let hard = std.num.min<u64>((base * prm[P_TM_HARD].to_u64()) / 100u64, (avail * 4u64) / 5u64 + 1u64)
@@ -86,7 +86,7 @@ pub struct SearchWorker {
     pub flags: InsightFlags,
     pub thread_id: u64,
     pub tb_hits: u64,                   // answers taken from the endgame tables in this search
-    pub prm: [i32; 133],
+    pub prm: [i32; 135],
 
     pub acc: AccStack,
     pub tiny: Vec<i16>,                 // the tiny network's accumulators, both sides, every ply
@@ -927,6 +927,7 @@ fn qsearch(
     tt: TranspositionTable,
     net: CrimsonNet,
     stop_flag: std.sync.Atomic<bool>,
+    qply: i32,       // 0 at the first quiescence node
 ) -> i32 {
     if check_stop(mut w, stop_flag) {
         return 0i32
@@ -966,7 +967,7 @@ fn qsearch(
             if high <= alpha { return high }
         }
         let corr = correction(w, b, sp)
-        let qtop = w.prm[P_X_QTOP]
+        let qtop = if w.prm[P_X_QPLY] > 0i32 && qply >= w.prm[P_X_QPLY] { 0i32 } else { w.prm[P_X_QTOP] }
         raw_eval = if known { ttp.static_eval } else { eval_pos(mut w, b, ply, att, net, qtop > 0i32, beta - corr, if qtop > 1i32 { qtop } else { 0i32 }, 0i32).score }
         if w.nodes >= w.leaf_next && !ttp.hit { sample_leaf(mut w, b, att, raw_eval, ply, true) }
         let ev = adjust_eval(raw_eval, corr, b.halfmove)
@@ -1044,7 +1045,7 @@ fn qsearch(
         let undo = b.do_move(m, z)
         tt.warm(b.hash)
         let q_chk = b.in_check(att)
-        let score = -qsearch(mut w, mut b, -beta, -alpha, ply + 1u64, q_chk, att, z, tt, net, stop_flag)
+        let score = -qsearch(mut w, mut b, -beta, -alpha, ply + 1u64, q_chk, att, z, tt, net, stop_flag, qply + 1i32)
         b.undo_move(m, undo)
 
         if w.stopped { return 0i32 }
@@ -1082,7 +1083,7 @@ fn alphabeta(
 ) -> i32 needs { Tables } {
     if ply < MAX_PLY { w.pv_len[ply] = 0u64 }
     if depth_in <= 0i32 && !(in_chk && w.prm[P_X_CHKEXT] == 1i32 && depth_in == 0i32) {
-        return qsearch(mut w, mut b, alpha_in, beta_in, ply, in_chk, att, z, tt, net, stop_flag)
+        return qsearch(mut w, mut b, alpha_in, beta_in, ply, in_chk, att, z, tt, net, stop_flag, 0i32)
     }
     if check_stop(mut w, stop_flag) {
         return 0i32
@@ -1166,10 +1167,10 @@ fn alphabeta(
         heat = w.ss_heat[sp]
     } else {
         corr = correction(w, b, sp)
-        let gap = if w.prm[P_X_MTOP] > 0i32 && !is_pv { w.prm[P_X_MTOP] + 64i32 * depth } else { 0i32 }
+        let gap = if w.prm[P_X_MTOP] < 0i32 || (depth < w.prm[P_X_MDEP] && !is_pv) { -1i32 } else if w.prm[P_X_MTOP] > 0i32 && !is_pv { w.prm[P_X_MTOP] + 64i32 * depth } else { 0i32 }
         let known = ttp.hit && ttp.static_eval != SCORE_NONE && w.prm[P_X_TTEV] == 1i32
             // A quick answer left behind by quiescence is good enough only where the attack layer would not have been asked.
-            && (!net.grid.loaded || (ttp.static_eval & 1i32) == 1i32 || (gap > 0i32 && (ttp.static_eval + corr - beta > gap || beta - ttp.static_eval - corr > gap)))
+            && (!net.grid.loaded || (ttp.static_eval & 1i32) == 1i32 || gap < 0i32 || (gap > 0i32 && (ttp.static_eval + corr - beta > gap || beta - ttp.static_eval - corr > gap)))
         if !known && !is_pv && w.prm[P_TN_MAIN] > 0i32 && net.tiny.loaded && depth <= w.prm[P_RFP_DEP] && (!tt_pv || w.prm[P_X_RFPPV] == 1i32) && beta > -SCORE_MATE_IN_MAX {
             // The same shortcut for reverse futility: even the floor clears beta by the largest margin that rule could ask for.
             let q = tiny_ask(net.tiny, w.tiny.view_of(), ply, b)
@@ -1258,7 +1259,7 @@ fn alphabeta(
         }
 
         if !audited && depth <= 4i32 && est + by_heat(w.prm[P_RAZ_BASE] + w.prm[P_RAZ_MUL] * depth * depth, heat, w.prm[P_HEAT_RAZ]) <= alpha {
-            let q = qsearch(mut w, mut b, alpha, alpha + 1i32, ply, false, att, z, tt, net, stop_flag)
+            let q = qsearch(mut w, mut b, alpha, alpha + 1i32, ply, false, att, z, tt, net, stop_flag, 0i32)
             if w.stopped { return 0i32 }
             if q <= alpha { return q }
         }
@@ -1333,7 +1334,7 @@ fn alphabeta(
                 let p_undo = b.do_move(pm, z)
                 tt.warm(b.hash)
                 let p_chk = b.in_check(att)
-                let pc_sc = -qsearch(mut w, mut b, -pc_beta, -pc_beta + 1i32, ply + 1u64, p_chk, att, z, tt, net, stop_flag)
+                let pc_sc = -qsearch(mut w, mut b, -pc_beta, -pc_beta + 1i32, ply + 1u64, p_chk, att, z, tt, net, stop_flag, 0i32)
                 if pc_sc >= pc_beta {
                     pc_sc = -alphabeta(mut w, mut b, pc_depth, -pc_beta, -pc_beta + 1i32, ply + 1u64, !cutnode, p_chk, att, z, tt, net, stop_flag)
                 }

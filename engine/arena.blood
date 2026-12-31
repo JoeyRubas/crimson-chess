@@ -3,7 +3,7 @@ namespace crimson
 // In-process self-play laboratory: two parameter sets of the same engine play paired games on every core, with no UCI
 // overhead. `duel` measures a difference; `spsa` (below) follows it.
 
-pub fn apply_params(mut prm: [i32; 133], spec: str) {
+pub fn apply_params(mut prm: [i32; 135], spec: str) {
     // "name=value,name=value"
     if spec.is_empty() || spec == "-" { return }
     let parts = spec.split(",")
@@ -48,7 +48,7 @@ fn parse_budget(s: str, soft: bool) -> Budget {
     }
 }
 
-fn move_limits(bud: Budget, prm: [i32; 133], left: u64) -> SearchLimits {
+fn move_limits(bud: Budget, prm: [i32; 135], left: u64) -> SearchLimits {
     if bud.bank == 0u64 { return bud.fixed }
     if bud.real {
         let ms = allot(prm, left / 1000u64, bud.inc / 1000u64, 0u64)
@@ -251,7 +251,7 @@ pub fn run_screen(
         for tid in 0..threads {
             let t = fork {
                 let list = ideas.split(",")
-                let base: [i32; 133] = PARAM_DEF
+                let base: [i32; 135] = PARAM_DEF
                 apply_params(mut base, base_spec)
                 let wa = SearchWorker.new(0u64, InsightFlags.all_on())
                 let wb = SearchWorker.new(0u64, InsightFlags.all_on())
@@ -424,7 +424,7 @@ pub fn run_mine(
     z: Zobrist,
 ) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, Tables } {
     let net = CrimsonNet.load(net_path)
-    let start_prm: [i32; 133] = PARAM_DEF
+    let start_prm: [i32; 135] = PARAM_DEF
     apply_params(mut start_prm, spec)
     let theta = Vec.filled<f64>(NP, 0.0f64)
     for i in 0..NP { theta[i] = start_prm[i].to_f64() }
@@ -465,7 +465,7 @@ pub fn run_mine(
                 let buf = std.bytes.Bytes.with_capacity(262144u64)
                 let pend = Vec.with_capacity<PendingSample>(360u64)
                 let base = Vec.filled<f64>(NP, 0.0f64)
-                let flips: [i32; 133] = [0i32; 133]
+                let flips: [i32; 135] = [0i32; 135]
                 let n: u64 = 0u64
                 while true {
                     let k = next.fetch_add(1u64, std.sync.Ordering.Relaxed)

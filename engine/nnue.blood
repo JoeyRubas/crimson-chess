@@ -1419,7 +1419,7 @@ pub fn nnue_evaluate(
     need_aux: bool,
     near: i32,       // where the search window lies, in raw network units
     gap_mid: i32,    // stop at the quick output when it is further than this from the window (0 = never stop)
-    gap_top: i32,    // the same for the attack layer
+    gap_top: i32,    // the same for the attack layer (negative = never ask it)
 ) -> EvalOutput {
     let stm = if b.side == WHITE { acc_w } else { acc_b }
     let ntm = if b.side == WHITE { acc_b } else { acc_w }
