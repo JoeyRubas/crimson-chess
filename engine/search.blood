@@ -102,7 +102,9 @@ pub struct SearchWorker {
     pub excluded: [u32; 130],
     pub ss_red: [i32; 144],             // plies taken off the move made at this ply
     pub ss_heat: [i32; 144],            // temperature of the position at this ply, relative to lukewarm
-    pub hot: bool,                      // some margin listens to the temperature
+    pub hot: bool,                      // some rule wants the temperature at every node; otherwise only the null move asks
+    pub ten_key: u64,                   // whose attack summary the next field holds
+    pub ten: (u64, u64),
     pub cut_cnt: [i32; 144],            // how many nodes at this ply have failed high under the current grandparent
     pub low_hist: Vec<i16>,             // first four plies * from * to, forgotten after every search
 
@@ -181,6 +183,8 @@ pub fn SearchWorker.new(thread_id: u64, flags: InsightFlags) -> SearchWorker {
         ss_red: [0i32; 144],
         ss_heat: [0i32; 144],
         hot: false,
+        ten_key: 0u64,
+        ten: (0u64, 0u64),
         cut_cnt: [0i32; 144],
         low_hist: Vec.filled<i16>(16384u64, 0i16),
         killers: [MOVE_NONE; 264],
@@ -242,12 +246,15 @@ pub fn eval_pos(mut w: SearchWorker, b: Board, ply: u64, att: AttackTables, net:
         let a_off = ply * NN_MAX_FT_OUT
         let z_off = ply * NN_MAX_LATENT
         let o_off = b.side.to_u64() * NN_MAX_LATENT
+        let tm = extract_tension_masks(b, att)
+        w.ten_key = b.hash
+        w.ten = tm
         nnue_evaluate(
             net,
             w.acc.white.view_of()[a_off..(a_off + net.ft_out)],
             w.acc.black.view_of()[a_off..(a_off + net.ft_out)],
             b,
-            att,
+            tm,
             w.flags,
             w.online_w.view_of()[o_off..(o_off + NN_MAX_LATENT)],
             mut w.latent_stack.slice_mut(z_off, z_off + NN_MAX_LATENT),
@@ -267,8 +274,19 @@ fn heat_at(mut w: SearchWorker, b: Board, ply: u64, att: AttackTables, net: Crim
     if !net.loaded { return 0i32 }
     acc_ensure(mut w.acc, net, b, ply)
     let a = ply * NN_MAX_FT_OUT
-    let t = nnue_tempo(net, w.acc.white.view_of()[a..(a + net.ft_out)], w.acc.black.view_of()[a..(a + net.ft_out)], b, att)
+    let tm = if w.ten_key == b.hash { w.ten } else { extract_tension_masks(b, att) }
+    let t = nnue_tempo(net, w.acc.white.view_of()[a..(a + net.ft_out)], w.acc.black.view_of()[a..(a + net.ft_out)], b, tm)
     std.num.clamp<i32>(t, 0i32, 400i32) - w.prm[P_HEAT_MID]
+}
+
+// The temperature for the one rule that uses it, worked out only when every other condition of that rule already holds.
+@inline(always)
+@overflow(wrap)
+fn null_heat(mut w: SearchWorker, b: Board, ply: u64, att: AttackTables, net: CrimsonNet, known: i32) -> i32 {
+    if w.hot { return known }
+    let h = if w.prm[P_HEAT_NMP] < 600i32 || w.prm[P_NMP_PASS] != 0i32 { heat_at(mut w, b, ply, att, net) } else { 0i32 }
+    w.ss_heat[ply + SS] = h
+    h
 }
 
 // A margin that is right for a lukewarm position, stretched for hot ones and shrunk for cold ones.
@@ -1170,9 +1188,10 @@ fn alphabeta(
 
         if depth >= 2i32 && est >= beta && ev + w.prm[P_NMP_DM] * depth - w.prm[P_NMP_OFF] >= beta
             && (cutnode || w.prm[P_X_NMPCUT] == 0i32)
-            && ev - heat - w.prm[P_HEAT_MID] + w.prm[P_HEAT_NMP] >= beta
             && ply >= w.nmp_min_ply && w.ss_move[sp - 1u64] != MOVE_NONE && beta > -SCORE_MATE_IN_MAX
-            && b.has_non_pawn_material(b.side) {
+            && b.has_non_pawn_material(b.side)
+            && ev - null_heat(mut w, b, ply, att, net, heat) - w.prm[P_HEAT_MID] + w.prm[P_HEAT_NMP] >= beta {
+            if !w.hot { heat = w.ss_heat[sp] }
             let r = (w.prm[P_NMP_BASE] + w.prm[P_NMP_DEP] * depth
                     + (std.num.clamp<i32>(ev - heat - w.prm[P_HEAT_MID] - beta, -100i32, 300i32) * w.prm[P_NMP_PASS]) / 100i32) / 1024i32
                 + std.num.min<i32>((est - beta) / w.prm[P_NMP_DIV], 4i32)
@@ -1678,7 +1697,7 @@ pub fn search_position(
     }
     for i in 0..16384u64 { w.low_hist[i] = 0i16 }
     w.hot = w.prm[P_HEAT_RFP] != 0i32 || w.prm[P_HEAT_FUT] != 0i32 || w.prm[P_HEAT_RAZ] != 0i32 || w.prm[P_HEAT_LMP] != 0i32
-        || w.prm[P_HEAT_LMR] != 0i32 || w.prm[P_HEAT_NMP] < 600i32 || w.prm[P_HEAT_HIND] != 0i32 || w.prm[P_X_AUDIT] != 0i32 || w.prm[P_X_TRIAL] != 0i32 || w.prm[P_NMP_PASS] != 0i32
+        || w.prm[P_HEAT_LMR] != 0i32 || w.prm[P_HEAT_HIND] != 0i32 || w.prm[P_X_AUDIT] != 0i32 || w.prm[P_X_TRIAL] != 0i32
         || w.prm[P_JG_ALL] + w.prm[P_JG_CUT] + w.prm[P_JG_WAS] + w.prm[P_JG_PV] + w.prm[P_JUDGE_SKIP] != 0i32
     w.audit_ply = std.u64.MAX
 

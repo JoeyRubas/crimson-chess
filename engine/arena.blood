@@ -690,7 +690,7 @@ pub fn run_evals(in_path: str, out_path: str, net_path: str, count: u64, tempo: 
     for k in 0..n {
         let b = unpack_board(all[(k * 52u64)..(k * 52u64 + 52u64)], z)
         acc_reset_root(mut w.acc, net, b)
-        let v = if tempo { nnue_tempo(net, w.acc.white.view_of()[0u64..net.ft_out], w.acc.black.view_of()[0u64..net.ft_out], b, att) } else { eval_pos(mut w, b, 0u64, att, net, true).score }
+        let v = if tempo { nnue_tempo(net, w.acc.white.view_of()[0u64..net.ft_out], w.acc.black.view_of()[0u64..net.ft_out], b, extract_tension_masks(b, att)) } else { eval_pos(mut w, b, 0u64, att, net, true).score }
         out.push_u16_le(v.to_u16())
     }
     write_file(out_path, out) catch { _ => () }

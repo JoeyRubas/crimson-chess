@@ -1397,7 +1397,7 @@ pub fn nnue_evaluate(
     acc_w: [i16],
     acc_b: [i16],
     b: Board,
-    att: AttackTables,
+    tm: (u64, u64),
     flags: InsightFlags,
     online_w: [f32],
     mut z2_out: [f32],
@@ -1409,7 +1409,6 @@ pub fn nnue_evaluate(
     let piece_cnt = b.occ[2].popcount()
     let out_bucket = if piece_cnt <= 2u64 { 0u64 } else { std.num.min<u64>((piece_cnt - 2u64) / 4u64, 7u64) }
     if net.version == 10u32 {
-        let tm = extract_tension_masks(b, att)
         return EvalOutput {
             score: std.num.clamp<i32>(deep_evaluate(net.deep, stm, ntm, out_bucket, tm.0, tm.1), -SCORE_MATE_IN_MAX + 200i32, SCORE_MATE_IN_MAX - 200i32),
             volatility: 60i32,
@@ -1435,7 +1434,6 @@ pub fn nnue_evaluate(
     let t_m0: u64 = 0u64
     let t_m1: u64 = 0u64
     if flags.use_tension {
-        let tm = extract_tension_masks(b, att)
         t_m0 = tm.0
         t_m1 = tm.1
         let tvw = net.tension_val_w.view_of()
@@ -1649,7 +1647,7 @@ pub fn nnue_evaluate(
 // two answers. Each is from its own mover's viewpoint, so everything cancels except the value of the tempo.
 // Both answers read the same accumulators, and (s*s + n*n) * (w0 + w1) + 2 * s*n * w2 gives their sum in one pass.
 @overflow(wrap)
-pub fn nnue_tempo(net: CrimsonNet, stm_in: [i16], ntm_in: [i16], b: Board, att: AttackTables) -> i32 {
+pub fn nnue_tempo(net: CrimsonNet, stm_in: [i16], ntm_in: [i16], b: Board, tm: (u64, u64)) -> i32 {
     if net.version != 8u32 || net.ft_out != 512u64 { return 0i32 }
     let piece_cnt = b.occ[2].popcount()
     let out_bucket = if piece_cnt <= 2u64 { 0u64 } else { std.num.min<u64>((piece_cnt - 2u64) / 4u64, 7u64) }
@@ -1677,7 +1675,6 @@ pub fn nnue_tempo(net: CrimsonNet, stm_in: [i16], ntm_in: [i16], b: Board, att: 
     }
     let cross = std.simd.i32x8.reduce_add(acc2)
     let wide = std.simd.i32x8.reduce_add(std.simd.i32x8.wrapping_add(acc0, acc1)) + 2i32 * cross
-    let tm = extract_tension_masks(b, att)
     let tvw = net.tension_val_w.view_of()
     let tv = out_bucket * NN_TENSION_IN
     let t_sum: i32 = 0i32
