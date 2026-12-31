@@ -35,14 +35,25 @@ pub struct SearchLimits {
     pub hard_ms: u64,
     pub infinite: bool,
     pub silent: bool,
+    pub clocked: bool,     // soft_nodes is a share of a game clock: stretch or shrink it by doubt, as with real time
 }
 
 pub fn SearchLimits.depth(d: i32) -> SearchLimits {
-    SearchLimits { max_depth: d, max_nodes: 0u64, soft_nodes: 0u64, soft_ms: 0u64, hard_ms: 0u64, infinite: false, silent: false }
+    SearchLimits { max_depth: d, max_nodes: 0u64, soft_nodes: 0u64, soft_ms: 0u64, hard_ms: 0u64, infinite: false, silent: false, clocked: false }
 }
 
 pub fn SearchLimits.nodes(n: u64) -> SearchLimits {
-    SearchLimits { max_depth: 64i32, max_nodes: n, soft_nodes: 0u64, soft_ms: 0u64, hard_ms: 0u64, infinite: false, silent: true }
+    SearchLimits { max_depth: 64i32, max_nodes: n, soft_nodes: 0u64, soft_ms: 0u64, hard_ms: 0u64, infinite: false, silent: true, clocked: false }
+}
+
+// How much of the clock one move may use: (aim, ceiling). Units are whatever the clock counts: milliseconds in a real
+// game, nodes in the laboratory, where games under a clock stay repeatable and do not care how busy the machine is.
+@overflow(wrap)
+pub fn allot(prm: [i32; 101], avail: u64, inc: u64, movestogo: u64) -> (u64, u64) {
+    let base = (if movestogo > 0u64 { avail / (movestogo + 1u64) } else { (avail * 10u64) / prm[P_TM_DIV].to_u64() }) + (inc * prm[P_TM_INC].to_u64()) / 100u64
+    let soft = std.num.min<u64>(base, avail / 3u64 + 1u64)
+    let hard = std.num.min<u64>((base * prm[P_TM_HARD].to_u64()) / 100u64, (avail * 4u64) / 5u64 + 1u64)
+    (soft, std.num.max<u64>(hard, soft))
 }
 
 @derive(Copy)
@@ -74,7 +85,7 @@ pub struct SearchWorker {
     pub limits: SearchLimits,
     pub flags: InsightFlags,
     pub thread_id: u64,
-    pub prm: [i32; 93],
+    pub prm: [i32; 101],
 
     pub acc: AccStack,
 
@@ -120,6 +131,12 @@ pub struct SearchWorker {
     pub leaf_next: u64,
     pub leaf_rng: u64,
     pub leaf_buf: std.bytes.Bytes,
+
+    // Cutoff facts: every finished node proves that its position is worth at least, at most, or exactly some score.
+    // Alpha-beta throws that away; with fact_depth set, a share of those proofs is written down as training data.
+    pub fact_depth: i32,                // shallowest search worth quoting
+    pub fact_share: u64,                // out of 256
+    pub fact_buf: std.bytes.Bytes,
 }
 
 pub fn SearchWorker.new(thread_id: u64, flags: InsightFlags) -> SearchWorker {
@@ -178,6 +195,9 @@ pub fn SearchWorker.new(thread_id: u64, flags: InsightFlags) -> SearchWorker {
         leaf_next: std.u64.MAX,
         leaf_rng: thread_id * 7919u64 + 1u64,
         leaf_buf: std.bytes.Bytes.with_capacity(64u64),
+        fact_depth: 1000i32,
+        fact_share: 256u64,
+        fact_buf: std.bytes.Bytes.with_capacity(64u64),
     }
 }
 
@@ -233,6 +253,16 @@ fn sample_leaf(mut w: SearchWorker, b: Board, att: AttackTables, score: i32, ply
     w.leaf_next = w.nodes + 1u64 + splitmix64(mut w.leaf_rng) % (w.leaf_gap * 2u64)
     let s = pack_sample(b, att, score, score, MOVE_NONE, true, false, ply)
     serialize_sample(s, 1u8, mut w.leaf_buf)
+}
+
+@inline(never)
+@overflow(wrap)
+fn record_fact(mut w: SearchWorker, b: Board, att: AttackTables, score: i32, raw_eval: i32, best_move: u32, bound: u8, depth: i32, ply: u64) {
+    if splitmix64(mut w.leaf_rng) % 256u64 >= w.fact_share { return }
+    let s = pack_sample(b, att, score, raw_eval, best_move, true, false, ply)
+    s.sample_flags |= bound << 2u8
+    s.swing_cp = depth.to_u16()
+    serialize_sample(s, 1u8, mut w.fact_buf)
 }
 
 @inline(always)
@@ -1229,6 +1259,10 @@ fn alphabeta(
 
     if !has_excl {
         let bound = if best_score >= beta { TT_LOWER } else if is_pv && best_move != MOVE_NONE { TT_EXACT } else { TT_UPPER }
+        if depth >= w.fact_depth && !in_chk && raw_eval != SCORE_NONE && best_score > -1500i32 && best_score < 1500i32
+            && (best_move == MOVE_NONE || (!move_is_capture(best_move) && !move_is_promo(best_move))) {
+            record_fact(mut w, b, att, best_score, raw_eval, best_move, bound, depth, ply)
+        }
         tt.store(b.hash, best_move, best_score, raw_eval, depth, bound, tt_pv, ply.to_i32())
 
         if !in_chk && (best_move == MOVE_NONE || !move_is_capture(best_move))
@@ -1395,21 +1429,25 @@ pub fn search_position(
             print_info(w, tt, depth, score)
         }
 
-        if limits.soft_nodes > 0u64 && w.nodes >= limits.soft_nodes { break }
+        if limits.soft_nodes > 0u64 && !limits.clocked && w.nodes >= limits.soft_nodes { break }
 
-        if timed {
-            let elapsed_ms = (std.perf.now_ns() - w.start_ns) / 1000000u64
+        if timed || limits.clocked {
             let scale: u64 = 100u64
             if depth >= 6i32 {
                 // Spend by doubt: how much of the tree disagrees with the current move, how recently it changed, and
                 // whether the score is sliding.
                 let bm = w.root_nodes[move_from(best_move) * 64u64 + move_to(best_move)]
                 let frac = if w.nodes > 0u64 { (bm * 100u64) / w.nodes } else { 50u64 }
-                scale = 215u64 - std.num.min<u64>((frac * 160u64) / 100u64, 165u64)
-                scale = (scale * (128u64 - std.num.min<u64>(stable, 9u64) * 6u64)) / 100u64
-                scale = (scale * (100i32 + std.num.clamp<i32>(drop * 2i32, -12i32, 80i32)).to_u64()) / 100u64
+                let top = w.prm[P_TM_BASE].to_u64()
+                scale = top - std.num.min<u64>((frac * w.prm[P_TM_FRAC].to_u64()) / 100u64, top - 50u64)
+                scale = (scale * (1280u64 - std.num.min<u64>(stable, 9u64) * w.prm[P_TM_STAB].to_u64())) / 1000u64
+                scale = (scale * (100i32 + std.num.clamp<i32>((drop * w.prm[P_TM_DROP]) / 10i32, -12i32, 80i32)).to_u64()) / 100u64
+                let gap = score - root_ev.score
+                scale = (scale * (10000i32 + std.num.min<i32>(if gap < 0i32 { -gap } else { gap }, 150i32) * w.prm[P_TM_CPLX]).to_u64()) / 10000u64
             }
-            if elapsed_ms >= (limits.soft_ms * scale) / 100u64 {
+            if limits.clocked {
+                if w.nodes >= (limits.soft_nodes * scale) / 100u64 { break }
+            } else if (std.perf.now_ns() - w.start_ns) / 1000000u64 >= (limits.soft_ms * scale) / 100u64 {
                 break
             }
         }

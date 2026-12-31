@@ -12,22 +12,24 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
             return
         }
         if args.len() > 8u64 && args[0] == "duel" {
-            // crimson duel <specA> <specB> <pairs> <nodes> <threads> <seed> <book> <netA> [netB]
-            run_duel(args[1], args[2], std.num.parse_u64(args[3]) ?? 100u64, std.num.parse_u64(args[4]) ?? 10000u64,
+            // crimson duel <specA> <specB> <pairs> <nodes | bank+inc> <threads> <seed> <book> <netA> [netB]
+            run_duel(args[1], args[2], std.num.parse_u64(args[3]) ?? 100u64, args[4],
                 std.num.parse_u64(args[5]) ?? 2u64, std.num.parse_u64(args[6]) ?? 1u64, args[7], args[8],
                 if args.len() > 9u64 { args[9] } else { args[8] }, att, z)
             return
         }
         if args.len() > 8u64 && args[0] == "mine" {
-            // crimson mine <out> <pairs> <soft_nodes> <threads> <seed> <net> <leaf_gap> <tune 0|1> [startspec]
-            run_mine(args[1], std.num.parse_u64(args[2]) ?? 100u64, std.num.parse_u64(args[3]) ?? 3000u64,
+            // crimson mine <out> <pairs> <soft_nodes | bank+inc> <threads> <seed> <net> <leaf_gap> <tune 0|1> [startspec] [fact_depth] [fact_share/256]
+            run_mine(args[1], std.num.parse_u64(args[2]) ?? 100u64, args[3],
                 std.num.parse_u64(args[4]) ?? 2u64, std.num.parse_u64(args[5]) ?? 1u64, args[6],
-                std.num.parse_u64(args[7]) ?? 0u64, args[8] == "1", if args.len() > 9u64 { args[9] } else { "-" }, att, z)
+                std.num.parse_u64(args[7]) ?? 0u64, args[8] == "1", if args.len() > 9u64 { args[9] } else { "-" },
+                if args.len() > 10u64 { std.num.parse_u64(args[10]) ?? 0u64 } else { 0u64 },
+                if args.len() > 11u64 { std.num.parse_u64(args[11]) ?? 256u64 } else { 256u64 }, att, z)
             return
         }
         if args.len() > 8u64 && args[0] == "screen" {
-            // crimson screen <pairs> <nodes> <threads> <seed> <book> <net> <basespec> <idea=value,...>
-            run_screen(std.num.parse_u64(args[1]) ?? 100u64, std.num.parse_u64(args[2]) ?? 5000u64, std.num.parse_u64(args[3]) ?? 2u64,
+            // crimson screen <pairs> <nodes | bank+inc> <threads> <seed> <book> <net> <basespec> <idea=value,...>
+            run_screen(std.num.parse_u64(args[1]) ?? 100u64, args[2], std.num.parse_u64(args[3]) ?? 2u64,
                 std.num.parse_u64(args[4]) ?? 1u64, args[5], args[6], args[7], args[8], att, z)
             return
         }

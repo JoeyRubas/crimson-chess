@@ -73,6 +73,14 @@ se_min              7     4    10    0     # depth from which the hash move is t
 rfp_dep             9     6    16    0
 fut_dep             8     6    16    0
 qs_evas             1     1     4    0     # quiet check evasions tried in quiescence before giving up
+tm_div             220   120   420   14     # clock: tenths of a move the remaining time is split over
+tm_inc              75    40   100    4     # clock: percent of the increment spent every move
+tm_hard            350   180   800   25     # clock: ceiling for one move, percent of its share
+tm_base            215   140   330   10     # clock: starting point of the doubt scale, percent
+tm_frac            160    50   260   12     # clock: how much a tree that agrees on one move saves
+tm_stab             60    10   120    6     # clock: saving per iteration without a new best move, tenths of a percent
+tm_drop             20     0    90    5     # clock: extra time per centipawn of falling score, tenths of a percent
+tm_cplx              0     0   100    7     # clock: extra time when the search disagrees with the network
 evd_mul              6     0    30    3     # credit or blame the previous quiet move by how the static eval moved
 evd_off             38     0   120    6     # being on move is worth something: do not blame every move for it
 # Structural switches (step 0 = never tuned): compared by `crimson duel`, then fixed.

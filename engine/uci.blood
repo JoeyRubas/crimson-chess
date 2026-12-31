@@ -100,6 +100,7 @@ pub fn run_bench(depth: i32, net_path: str, att: AttackTables, z: Zobrist) needs
             hard_ms: 0u64,
             infinite: false,
             silent: true,
+            clocked: false,
         }
         let res = search_position(mut worker, mut b, lim, att, z, tt, net, stop_flag)
         total_nodes += res.nodes
@@ -282,10 +283,9 @@ pub fn run_uci(default_net_path: str, att: AttackTables, z: Zobrist) needs { std
                 let my_inc = if board.side == WHITE { winc } else { binc }
                 let overhead: u64 = 25u64
                 let avail = if my_time > overhead { my_time - overhead } else { 1u64 }
-                let mtg = if movestogo > 0u64 { movestogo + 1u64 } else { 22u64 }
-                let base = avail / mtg + (my_inc * 3u64) / 4u64
-                soft_ms = std.num.min<u64>(base, avail / 3u64 + 1u64)
-                hard_ms = std.num.min<u64>((base * 7u64) / 2u64, (avail * 4u64) / 5u64 + 1u64)
+                let share = allot(worker.prm, avail, my_inc, movestogo)
+                soft_ms = share.0
+                hard_ms = share.1
                 if soft_ms < 5u64 { soft_ms = 5u64 }
                 if hard_ms < soft_ms { hard_ms = soft_ms }
             }
@@ -302,12 +302,13 @@ pub fn run_uci(default_net_path: str, att: AttackTables, z: Zobrist) needs { std
                 hard_ms,
                 infinite,
                 silent: false,
+                clocked: false,
             }
 
             let carry = inbuf.to_str_range(0u64, inbuf.len()) ?? ""
             inbuf.clear()
             let eof = false
-            let helper_lim = SearchLimits { max_depth, max_nodes: 0u64, soft_nodes: 0u64, soft_ms: 0u64, hard_ms, infinite: true, silent: true }
+            let helper_lim = SearchLimits { max_depth, max_nodes: 0u64, soft_nodes: 0u64, soft_ms: 0u64, hard_ms, infinite: true, silent: true, clocked: false }
             scope {
                 let listener = fork { listen(carry, stop_flag, infinite) }
                 let best_m = MOVE_NONE
