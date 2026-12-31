@@ -49,7 +49,7 @@ pub fn SearchLimits.nodes(n: u64) -> SearchLimits {
 // How much of the clock one move may use: (aim, ceiling). Units are whatever the clock counts: milliseconds in a real
 // game, nodes in the laboratory, where games under a clock stay repeatable and do not care how busy the machine is.
 @overflow(wrap)
-pub fn allot(prm: [i32; 124], avail: u64, inc: u64, movestogo: u64) -> (u64, u64) {
+pub fn allot(prm: [i32; 125], avail: u64, inc: u64, movestogo: u64) -> (u64, u64) {
     let base = (if movestogo > 0u64 { avail / (movestogo + 1u64) } else { (avail * 10u64) / prm[P_TM_DIV].to_u64() }) + (inc * prm[P_TM_INC].to_u64()) / 100u64
     let soft = std.num.min<u64>(base, avail / 3u64 + 1u64)
     let hard = std.num.min<u64>((base * prm[P_TM_HARD].to_u64()) / 100u64, (avail * 4u64) / 5u64 + 1u64)
@@ -85,7 +85,7 @@ pub struct SearchWorker {
     pub limits: SearchLimits,
     pub flags: InsightFlags,
     pub thread_id: u64,
-    pub prm: [i32; 124],
+    pub prm: [i32; 125],
 
     pub acc: AccStack,
 
@@ -281,9 +281,26 @@ fn by_heat(margin: i32, heat: i32, k: i32) -> i32 {
 
 @inline(never)
 @overflow(wrap)
-fn sample_leaf(mut w: SearchWorker, b: Board, att: AttackTables, score: i32, ply: u64) {
+fn sample_leaf(mut w: SearchWorker, b: Board, att: AttackTables, score: i32, ply: u64, qs: bool) {
     w.leaf_next = w.nodes + 1u64 + splitmix64(mut w.leaf_rng) % (w.leaf_gap * 2u64)
     let s = pack_sample(b, att, score, score, MOVE_NONE, true, false, ply)
+    if w.prm[P_X_PATH] == 1i32 {
+        // Write down the evaluations of the four positions before this one on the line, seen by the side to move here.
+        let sp = ply + SS
+        let p: [u64; 4] = [0u64; 4]
+        for k in 0..4u64 {
+            let v = w.ss_eval[sp - 1u64 - k]
+            p[k] = c16(if v == SCORE_NONE { 32000i32 } else if (k & 1u64) == 0u64 { -v } else { v }).to_u64()
+        }
+        s.tension_lo = p[0] | (p[1] << 16u64) | (p[2] << 32u64) | (p[3] << 48u64)
+        let c = correction(w, b, sp)
+        let m1 = w.ss_move[sp - 1u64]
+        let m2 = w.ss_move[sp - 2u64]
+        let fl = (if m1 == MOVE_NONE { 1u32 } else { 0u32 }) | (if m1 != MOVE_NONE && (move_is_capture(m1) || move_is_promo(m1)) { 2u32 } else { 0u32 })
+            | (if m2 == MOVE_NONE { 4u32 } else { 0u32 }) | (if m2 != MOVE_NONE && (move_is_capture(m2) || move_is_promo(m2)) { 8u32 } else { 0u32 }) | (if qs { 16u32 } else { 0u32 })
+        s.tension_hi = c16(c).to_u32() | (fl << 16u32)
+        s.swing_cp = c16(adjust_eval(score, c, b.halfmove))
+    }
     serialize_sample(s, 1u8, mut w.leaf_buf)
 }
 
@@ -895,7 +912,7 @@ fn qsearch(
     let fut_base: i32 = -SCORE_INF
     if !in_chk {
         raw_eval = if ttp.hit && ttp.static_eval != SCORE_NONE { ttp.static_eval } else { eval_pos(mut w, b, ply, att, net, false).score }
-        if w.nodes >= w.leaf_next && !ttp.hit { sample_leaf(mut w, b, att, raw_eval, ply) }
+        if w.nodes >= w.leaf_next && !ttp.hit { sample_leaf(mut w, b, att, raw_eval, ply, true) }
         let ev = adjust_eval(raw_eval, correction(w, b, sp), b.halfmove)
         w.ss_eval[sp] = ev
         best_score = ev
@@ -1076,7 +1093,7 @@ fn alphabeta(
         heat = w.ss_heat[sp]
     } else {
         raw_eval = if ttp.hit && ttp.static_eval != SCORE_NONE && w.prm[P_X_TTEV] == 1i32 { ttp.static_eval } else { eval_pos(mut w, b, ply, att, net, true).score }
-        if w.nodes >= w.leaf_next && !ttp.hit { sample_leaf(mut w, b, att, raw_eval, ply) }
+        if w.nodes >= w.leaf_next && !ttp.hit { sample_leaf(mut w, b, att, raw_eval, ply, false) }
         corr = correction(w, b, sp)
         ev = adjust_eval(raw_eval, corr, b.halfmove)
         w.ss_eval[sp] = ev
