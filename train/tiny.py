@@ -31,7 +31,7 @@ full = CrimsonNetV6(ft_buckets=16, ft_out=512, pol_r4=True).to(dev)
 sd = torch.load(a.net, map_location=dev, weights_only=True)
 full.grid = None
 if "grid.u" in sd:
-    full.grid, full.attacks = Grid(sd["grid.u"].shape[1], sd["grid.u"].shape[1] // sd["grid.lin"].shape[1], sd["grid.o"].shape[1], sd["grid.a"].shape[1]).to(dev), Attacks(dev)
+    full.grid, full.attacks = Grid.like(sd).to(dev), Attacks(dev)
 full.load_state_dict(sd, strict=False)
 dec = Features(dev)
 rec = np.concatenate([np.fromfile(f, np.uint8, count=REC * (a.n // len(a.data))).reshape(-1, REC) for f in a.data])

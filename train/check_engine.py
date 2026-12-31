@@ -11,7 +11,7 @@ m = CrimsonNetV6(ft_buckets=16, ft_out=512, pol_r4=True).to(dev)
 sd = torch.load(pt, map_location=dev, weights_only=True)
 m.grid = None
 if "grid.u" in sd:
-    m.grid, m.attacks = Grid(sd["grid.u"].shape[1], sd["grid.u"].shape[1] // sd["grid.lin"].shape[1], sd["grid.o"].shape[1], sd["grid.a"].shape[1]).to(dev), Attacks(dev)
+    m.grid, m.attacks = Grid.like(sd).to(dev), Attacks(dev)
 m.load_state_dict(sd, strict=False)
 r = torch.from_numpy(np.fromfile(rec, np.uint8, count=N * REC).reshape(-1, REC)).to(dev)
 with torch.no_grad():

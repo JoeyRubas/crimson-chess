@@ -118,14 +118,17 @@ def fake(x, q):
 
 
 class Grid(torch.nn.Module):
-    """One round of message passing over the attack graph. Every attacker sends its square a small vector that depends only on
-    what kind of piece it is; the square adds them up and clips the sum, so "attacked twice, defended once" is something it can
-    represent; the result is weighed by whatever stands there, and the 64 squares are added into a few numbers. A small hidden
-    layer then reads those numbers together with the network's own activations."""
+    """One round of message passing over the attack graph, done by table lookup.
+    The set of pieces of one side that attack a square is a word: 9 bits (one pawn, two pawns, one knight, two knights, bishop,
+    one rook, two rooks, queen, king), so 512 possible words. Each side has a table with a learned vector per word. A square adds
+    the two vectors it is dealt and clips the sum, so "attacked twice, defended once" is something it can represent; the result is
+    weighed by whatever stands there; the 64 squares are added into a few numbers; and a small hidden layer reads those together
+    with the network's own activations."""
     UQ, VQ, TOP = 32.0, 64.0, 127 / 32
-    def __init__(self, d=64, g=4, hid=32, acts=512):
+    def __init__(self, d=64, g=4, hid=16, acts=512):
         super().__init__()
-        self.u = torch.nn.Parameter(torch.randn(12, d) * 0.3)
+        self.u = torch.nn.Parameter(torch.randn(2, 9, d) * 0.3)          # what a word means, letter by letter ...
+        self.w = torch.nn.Parameter(torch.zeros(2, 512, d))              # ... and what it means beyond its letters
         self.b = torch.nn.Parameter(torch.zeros(d))
         self.v = torch.nn.Parameter(torch.randn(13, 64, d) * 0.05)
         self.g, self.n = g, d // g
@@ -135,13 +138,33 @@ class Grid(torch.nn.Module):
         self.o = torch.nn.Parameter(torch.zeros(8, hid))
         self.lin = torch.nn.Parameter(torch.zeros(8, self.n))
         self.register_buffer("sq", torch.arange(64), persistent=False)
+        self.register_buffer("bits", ((torch.arange(512).unsqueeze(1) >> torch.arange(9)) & 1).float(), persistent=False)
+
+    @staticmethod
+    def like(sd):
+        """An empty layer with the shape of a saved one."""
+        d, n = sd["grid.v"].shape[2], sd["grid.lin"].shape[1]
+        return Grid(d, d // n, sd["grid.o"].shape[1], sd["grid.a"].shape[1])
 
     def limit(self):
-        self.u.clamp_(-3.9, 3.9); self.b.clamp_(-3.9, 3.9); self.v.clamp_(-1.98, 1.98); self.a.clamp_(-1.98, 1.98)
+        self.u.clamp_(-3.9, 3.9); self.w.clamp_(-3.9, 3.9); self.b.clamp_(-3.9, 3.9); self.v.clamp_(-1.98, 1.98); self.a.clamp_(-1.98, 1.98)
+
+    def tables(self):
+        t = self.bits @ self.u + self.w
+        return torch.stack([t[0] + self.b, t[1]]).clamp(-127 / 32, 127 / 32)
+
+    @staticmethod
+    def words(cnt):
+        """12 x 64 attack counts -> the word on every square, for the mover's side and the other."""
+        c = cnt.view(len(cnt), 2, 6, 64)
+        bit = lambda t, k, at: (c[:, :, t] >= k).long() << at
+        return bit(0, 1, 0) | bit(0, 2, 1) | bit(1, 1, 2) | bit(1, 2, 3) | bit(2, 1, 4) | bit(3, 1, 5) | bit(3, 2, 6) | bit(4, 1, 7) | bit(5, 1, 8)
 
     def forward(self, tok, cnt, own, their, z, bkt):
-        f = (cnt.transpose(1, 2).to(self.u.dtype) @ fake(self.u, self.UQ) + fake(self.b, self.UQ)).clamp(0.0, self.TOP)
-        h = (f * fake(self.v, self.VQ)[tok, self.sq]).sum(1).view(len(tok), self.n, self.g).sum(-1)
+        k = self.words(cnt)
+        t = fake(self.tables(), self.UQ)
+        f = (F.embedding(k[:, 0], t[0]) + F.embedding(k[:, 1], t[1])).clamp(0.0, self.TOP)
+        h = (f * F.embedding(tok * 64 + self.sq, fake(self.v, self.VQ).flatten(0, 1))).sum(1).view(len(tok), self.n, self.g).sum(-1)
         y = torch.relu(self.c(torch.cat([h, z], 1)) + torch.cat([own, their], 1) @ self.a.t() + self.cb[bkt])
         return (h * self.lin[bkt]).sum(1) + (y * self.o[bkt]).sum(1)
 
@@ -271,12 +294,12 @@ def main():
         print("  resumed:", m.load_state_dict(sd, strict=False), flush=True)
     delta = [m.ft_delta.weight, m.out_delta, m.ten_val_delta, m.deep_val_delta]
     ids = {id(p) for p in delta}
-    grid = list(m.grid.parameters()) if m.grid is not None else []
-    ids |= {id(p) for p in grid}
+    grid = [p for n, p in m.grid.named_parameters() if n != "w"] if m.grid is not None else []
+    ids |= {id(p) for p in (m.grid.parameters() if m.grid is not None else [])}
     dead = {id(p) for n, p in m.named_parameters() if n.startswith(("vol", "pol"))}
     base = [p for p in m.parameters() if id(p) not in ids and id(p) not in dead]
     opt = torch.optim.AdamW([{"params": base, "weight_decay": 0.01, "mult": 1.0}, {"params": delta, "weight_decay": a.delta_wd, "mult": a.delta_lr}]
-                            + ([{"params": grid, "weight_decay": 0.01, "mult": a.grid_lr}] if grid else []),
+                            + ([{"params": grid, "weight_decay": 0.01, "mult": a.grid_lr}, {"params": [m.grid.w], "weight_decay": 0.1, "mult": a.grid_lr}] if grid else []),
                             lr=a.lr, betas=(0.9, 0.999), fused=True)
     scale = EVAL_SCALE / K
     steps = int(a.samples * 1e6 / a.bs)
@@ -359,7 +382,7 @@ def main():
             loss = loss + c * ((0.18 * F.binary_cross_entropy_with_logits(l, t, reduction="none") + 0.5 * (p - t) ** 2) * w * live).mean()
         opt.zero_grad(set_to_none=True)
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(base + delta + grid, 2.0)
+        torch.nn.utils.clip_grad_norm_(base + delta + ([*grid, m.grid.w] if grid else []), 2.0)
         opt.step()
         m.clamp_weights_()
         if m.grid is not None:                                  # both tables are bytes in the engine
