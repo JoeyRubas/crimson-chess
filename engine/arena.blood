@@ -20,28 +20,39 @@ pub fn apply_params(mut prm: [i32; 132], spec: str) {
     }
 }
 
-// What each side may spend: a fixed number of nodes per move ("5000"), or a game clock counted in nodes ("250000+2500").
+// What each side may spend: a fixed number of nodes per move ("5000"), a game clock counted in nodes ("250000+2500"), or
+// a real clock in milliseconds ("t1000+10"), where a slower evaluation pays for its slowness.
 @derive(Copy)
 struct Budget {
-    bank: u64,
+    bank: u64,          // nodes, or microseconds on a real clock
     inc: u64,
+    real: bool,
     fixed: SearchLimits,
 }
 
 fn parse_budget(s: str, soft: bool) -> Budget {
+    if s.starts_with("t") {
+        let parts = s[1u64..s.len()].split("+")
+        let inc = if parts.len() == 2u64 { std.num.parse_u64(parts[1]) ?? 0u64 } else { 0u64 }
+        return Budget { bank: (std.num.parse_u64(parts[0]) ?? 1000u64) * 1000u64, inc: inc * 1000u64, real: true, fixed: SearchLimits.nodes(5000u64) }
+    }
     let parts = s.split("+")
     let n = std.num.parse_u64(parts[0]) ?? 5000u64
     let lim = SearchLimits.nodes(n)
     if soft { lim.soft_nodes = n; lim.max_nodes = n * 8u64 }
     if parts.len() == 2u64 {
-        Budget { bank: n, inc: std.num.parse_u64(parts[1]) ?? 0u64, fixed: lim }
+        Budget { bank: n, inc: std.num.parse_u64(parts[1]) ?? 0u64, real: false, fixed: lim }
     } else {
-        Budget { bank: 0u64, inc: 0u64, fixed: lim }
+        Budget { bank: 0u64, inc: 0u64, real: false, fixed: lim }
     }
 }
 
 fn move_limits(bud: Budget, prm: [i32; 132], left: u64) -> SearchLimits {
     if bud.bank == 0u64 { return bud.fixed }
+    if bud.real {
+        let ms = allot(prm, left / 1000u64, bud.inc / 1000u64, 0u64)
+        return SearchLimits { max_depth: 64i32, max_nodes: 0u64, soft_nodes: 0u64, soft_ms: std.num.max<u64>(ms.0, 1u64), hard_ms: std.num.max<u64>(ms.1, 1u64), infinite: false, silent: true, clocked: false }
+    }
     let share = allot(prm, left, bud.inc, 0u64)
     SearchLimits { max_depth: 64i32, max_nodes: share.1, soft_nodes: share.0, soft_ms: 0u64, hard_ms: 0u64, infinite: false, silent: true, clocked: true }
 }
@@ -78,6 +89,7 @@ pub fn play_game(
         }
         if b.is_repetition_or_50() || b.is_insufficient_material() { return 1u8 }
         let sd = b.side.to_u64()
+        let t0 = std.perf.now_ns()
         let res = if b.side == WHITE {
             tt_w.new_search()
             search_position(mut white, mut b, move_limits(bud, white.prm, left[sd]), att, z, tt_w, net_w, stop_flag)
@@ -85,7 +97,8 @@ pub fn play_game(
             tt_b.new_search()
             search_position(mut black, mut b, move_limits(bud, black.prm, left[sd]), att, z, tt_b, net_b, stop_flag)
         }
-        left[sd] = left[sd] - std.num.min<u64>(res.nodes, left[sd]) + bud.inc
+        let spent = if bud.real { (std.perf.now_ns() - t0) / 1000u64 } else { res.nodes }
+        left[sd] = left[sd] - std.num.min<u64>(spent, left[sd]) + bud.inc
         let ws = if b.side == WHITE { res.score } else { -res.score }
         win_n = if ws >= 700i32 { win_n + 1i32 } else { 0i32 }
         loss_n = if ws <= -700i32 { loss_n + 1i32 } else { 0i32 }
@@ -112,7 +125,7 @@ fn read_book(path: str) -> Vec<str> needs { std.sys.Fs } {
     out
 }
 
-// crimson duel <specA> <specB> <pairs> <nodes> <threads> <seed> <book> <netA> [netB]
+// crimson duel <specA> <specB> <pairs> <nodes | bank+inc | tMS+MS> <threads> <seed> <book> <netA> [netB]
 pub fn run_duel(
     spec_a: str,
     spec_b: str,
@@ -341,6 +354,7 @@ fn mine_game(
         }
         if b.is_repetition_or_50() || b.is_insufficient_material() { return 1u8 }
         let sd = b.side.to_u64()
+        let t0 = std.perf.now_ns()
         let res = if b.side == WHITE {
             tt_w.new_search()
             search_position(mut white, mut b, move_limits(bud, white.prm, left[sd]), att, z, tt_w, net, stop_flag)
@@ -348,7 +362,8 @@ fn mine_game(
             tt_b.new_search()
             search_position(mut black, mut b, move_limits(bud, black.prm, left[sd]), att, z, tt_b, net, stop_flag)
         }
-        left[sd] = left[sd] - std.num.min<u64>(res.nodes, left[sd]) + bud.inc
+        let spent = if bud.real { (std.perf.now_ns() - t0) / 1000u64 } else { res.nodes }
+        left[sd] = left[sd] - std.num.min<u64>(spent, left[sd]) + bud.inc
         if res.score > -1400i32 && res.score < 1400i32 {
             let quiet = !in_chk && !move_is_capture(res.best_move) && !move_is_promo(res.best_move)
             pending.push(pack_sample(b, att, res.score, res.static_eval, res.best_move, quiet, in_chk, ply))
