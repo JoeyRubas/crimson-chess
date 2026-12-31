@@ -1,11 +1,11 @@
 namespace crimson
 
-// Fail-soft Principal Variation Search (PVS) integrated with CrimsonNet + all 5 Novel Insights:
-//   #1 Bitboard-Derived Tactical Tension Input Stream
-//   #2 Dual-Head Value + Epistemic Volatility Predictor (LMR/RFP/Aspiration/NMP/TimeMgmt)
-//   #3 Online Search-Tree Residual Adaptation (NLMS fast weights over L2 latent activations)
-//   #4 Accumulator-Shared Factorized Bilinear Policy Head (Move Ordering + Policy LMR)
-//   #5 Cross-Perspective Bilinear Gating (stm * ntm)
+// Crimson's search: fail-soft principal variation search over a staged move picker.
+//
+// Two rules shape this file:
+//   1. Every margin comes from `w.prm` (see scripts/params.txt), so self-play can tune it. No magic numbers in the tree.
+//   2. Everything learned during a search (histories, eval corrections) learns the *residual* error, never the whole
+//      error several times over. Independent tables then cooperate instead of overshooting.
 
 @derive(Copy)
 pub struct InsightFlags {
@@ -19,9 +19,9 @@ pub struct InsightFlags {
 pub fn InsightFlags.all_on() -> InsightFlags {
     InsightFlags {
         use_tension: true,
-        use_volatility: true,
-        use_online_adapt: true,
-        use_policy_head: true,
+        use_volatility: false,
+        use_online_adapt: false,
+        use_policy_head: false,
         use_cross_bilinear: true,
     }
 }
@@ -30,6 +30,7 @@ pub fn InsightFlags.all_on() -> InsightFlags {
 pub struct SearchLimits {
     pub max_depth: i32,
     pub max_nodes: u64,
+    pub soft_nodes: u64,   // stop starting new iterations past this count (0 = off)
     pub soft_ms: u64,
     pub hard_ms: u64,
     pub infinite: bool,
@@ -37,25 +38,11 @@ pub struct SearchLimits {
 }
 
 pub fn SearchLimits.depth(d: i32) -> SearchLimits {
-    SearchLimits {
-        max_depth: d,
-        max_nodes: 0u64,
-        soft_ms: 0u64,
-        hard_ms: 0u64,
-        infinite: false,
-        silent: false,
-    }
+    SearchLimits { max_depth: d, max_nodes: 0u64, soft_nodes: 0u64, soft_ms: 0u64, hard_ms: 0u64, infinite: false, silent: false }
 }
 
 pub fn SearchLimits.nodes(n: u64) -> SearchLimits {
-    SearchLimits {
-        max_depth: 64i32,
-        max_nodes: n,
-        soft_ms: 0u64,
-        hard_ms: 0u64,
-        infinite: false,
-        silent: true,
-    }
+    SearchLimits { max_depth: 64i32, max_nodes: n, soft_nodes: 0u64, soft_ms: 0u64, hard_ms: 0u64, infinite: false, silent: true }
 }
 
 @derive(Copy)
@@ -68,82 +55,80 @@ pub struct SearchResult {
     pub volatility: i32,
 }
 
+// Per-ply stacks are offset by SS so that "two plies ago" never needs a bounds branch.
+const SS: u64 = 6u64
+const SS_LEN: u64 = 144u64
+const NO_CONT: u64 = 589824u64          // continuation block used when there is no previous move
+const CONT_LEN: u64 = 638976u64         // 13 pieces * 64 squares * 768
+const PAWN_HIST_MASK: u64 = 511u64
+const CORR_MASK: u64 = 16383u64
+const NO_HIDX: u64 = 0xffffffffu64
+
 pub struct SearchWorker {
     pub nodes: u64,
     pub seldepth: i32,
     pub start_ns: u64,
     pub stopped: bool,
     pub nmp_min_ply: u64,
+    pub root_depth: i32,
     pub limits: SearchLimits,
     pub flags: InsightFlags,
     pub thread_id: u64,
+    pub prm: [i32; 74],
 
-    // Lazy incremental NNUE accumulator stack
     pub acc: AccStack,
 
-    // Pre-allocated per-ply move lists (zero 2KB memset per node!)
-    pub move_lists: Vec<MoveList>,
+    pub move_lists: Vec<MoveList>,      // captures and queen promotions
+    pub quiet_lists: Vec<MoveList>,
 
-    // PV table [ply * MAX_PLY + i]
     pub pv_table: Vec<u32>,
-    pub pv_len: [u64; 128],
+    pub pv_len: [u64; 130],
 
-    // Per-ply search stacks
-    pub eval_stack: [i32; 128],
-    pub vol_stack: [i32; 128],
-    pub move_stack: [u32; 128],
-    pub piece_stack: [u8; 128],
-    pub excluded: [u32; 128],
+    pub ss_eval: [i32; 144],
+    pub ss_move: [u32; 144],
+    pub ss_cont: [u64; 144],            // continuation-history block of the move made at this ply
+    pub ss_hidx: [u64; 144],            // butterfly index of the quiet move made at this ply
+    pub excluded: [u32; 130],
 
-    // Move ordering heuristics
-    pub killers: [u32; 256],
-    pub countermoves: Vec<u32>,       // 4096
-    pub history: Vec<i32>,            // 8192
-    pub cap_history: Vec<i32>,        // 4608
-    pub cont_history: Vec<i16>,       // 589824
+    pub killers: [u32; 264],
+    pub countermoves: Vec<u32>,         // 4096
+    pub history: Vec<i16>,              // side * from-threatened * to-threatened * from * to = 32768
+    pub cap_history: Vec<i16>,          // 4608
+    pub cont_history: Vec<i16>,         // CONT_LEN
+    pub pawn_history: Vec<i16>,         // 512 pawn structures * 768
 
-    // Correction history (pawn + white/black non-pawn + minor + major + 1-ply continuation!)
-    pub pawn_corr: Vec<i32>,          // 32768
-    pub non_pawn_w_corr: Vec<i32>,    // 32768
-    pub non_pawn_b_corr: Vec<i32>,    // 32768
-    pub minor_corr: Vec<i32>,         // 32768
-    pub major_corr: Vec<i32>,         // 32768
-    pub cont_corr: Vec<i32>,          // 2 * 12 * 64 = 1536
+    pub pawn_corr: Vec<i32>,
+    pub non_pawn_w_corr: Vec<i32>,
+    pub non_pawn_b_corr: Vec<i32>,
+    pub minor_corr: Vec<i32>,
+    pub major_corr: Vec<i32>,
+    pub cont_corr: Vec<i32>,            // side * 832
 
-    // Root node counts per move (for time management)
     pub root_nodes: [u64; 4096],
+    pub ln_tab: [i32; 64],              // 32 * ln(x)
 
-    // Precomputed LMR table [depth * 64 + move_idx]
-    pub lmr_table: Vec<i32>,
-
-    // Insight #3: Perspective-split Online Search-Tree Residual Adaptation (2 sides * up to 32-dim fast weights)
-    pub online_w: Vec<f32>,           // 2 * NN_MAX_LATENT (64)
-    pub latent_stack: Vec<f32>,       // MAX_PLY * NN_MAX_LATENT
+    pub online_w: Vec<f32>,
+    pub latent_stack: Vec<f32>,
     pub latent_valid: [bool; 128],
 
-    // Insight #4: Per-ply factorized bilinear policy logits (marginal + optional Rank-4 U/V factors)
-    pub policy_from: Vec<i16>,        // MAX_PLY * 64
-    pub policy_to: Vec<i16>,          // MAX_PLY * 64
-    pub policy_u: Vec<i16>,           // MAX_PLY * 256 (v8 rank-4 from factors)
-    pub policy_v: Vec<i16>,           // MAX_PLY * 256 (v8 rank-4 to factors)
-    pub policy_r4: [bool; 128],
-    pub policy_mean: [i32; 128],
-    pub policy_valid: [bool; 128],
+    // Leaf sampler: keeps a random subset of the positions the network is actually asked about, so a teacher can
+    // label the same distribution the engine lives in rather than only the positions that reach the board.
+    pub leaf_gap: u64,                  // mean nodes between samples (0 = off)
+    pub leaf_next: u64,
+    pub leaf_rng: u64,
+    pub leaf_buf: std.bytes.Bytes,
 }
 
 pub fn SearchWorker.new(thread_id: u64, flags: InsightFlags) -> SearchWorker {
-    let lmr_table = Vec.filled<i32>(64u64 * 64u64, 0i32)
-    for d in 1..64u64 {
-        let ld = std.f64.ln(d.to_f64())
-        for m in 1..64u64 {
-            let lm = std.f64.ln(m.to_f64())
-            let r = (0.75f64 + (ld * lm) / 2.25f64).to_i32()
-            lmr_table[d * 64u64 + m] = r
-        }
+    let ln_tab: [i32; 64] = [0i32; 64]
+    for x in 1..64u64 {
+        ln_tab[x] = (std.f64.ln(x.to_f64()) * 32.0f64 + 0.5f64).to_i32()
     }
-    let move_lists = Vec.with_capacity<MoveList>(MAX_PLY)
-    for _ in 0..MAX_PLY {
+    let move_lists = Vec.with_capacity<MoveList>(MAX_PLY + 2u64)
+    let quiet_lists = Vec.with_capacity<MoveList>(MAX_PLY + 2u64)
+    for _ in 0..(MAX_PLY + 2u64) {
         move_lists.push(MoveList.new())
+        quiet_lists.push(MoveList.new())
     }
     SearchWorker {
         nodes: 0u64,
@@ -151,57 +136,59 @@ pub fn SearchWorker.new(thread_id: u64, flags: InsightFlags) -> SearchWorker {
         start_ns: 0u64,
         stopped: false,
         nmp_min_ply: 0u64,
+        root_depth: 1i32,
         limits: SearchLimits.depth(64i32),
         flags,
         thread_id,
+        prm: PARAM_DEF,
         acc: AccStack.new(),
         move_lists,
-        pv_table: Vec.filled<u32>(MAX_PLY * MAX_PLY, MOVE_NONE),
-        pv_len: [0u64; 128],
-        eval_stack: [SCORE_NONE; 128],
-        vol_stack: [60i32; 128],
-        move_stack: [MOVE_NONE; 128],
-        piece_stack: [NO_PIECE; 128],
-        excluded: [MOVE_NONE; 128],
-        killers: [MOVE_NONE; 256],
+        quiet_lists,
+        pv_table: Vec.filled<u32>((MAX_PLY + 2u64) * MAX_PLY, MOVE_NONE),
+        pv_len: [0u64; 130],
+        ss_eval: [SCORE_NONE; 144],
+        ss_move: [MOVE_NONE; 144],
+        ss_cont: [NO_CONT; 144],
+        ss_hidx: [NO_HIDX; 144],
+        excluded: [MOVE_NONE; 130],
+        killers: [MOVE_NONE; 264],
         countermoves: Vec.filled<u32>(4096u64, MOVE_NONE),
-        history: Vec.filled<i32>(8192u64, 0i32),
-        cap_history: Vec.filled<i32>(4608u64, 0i32),
-        cont_history: Vec.filled<i16>(589824u64, 0i16),
+        history: Vec.filled<i16>(32768u64, 0i16),
+        cap_history: Vec.filled<i16>(4608u64, 0i16),
+        cont_history: Vec.filled<i16>(CONT_LEN, 0i16),
+        pawn_history: Vec.filled<i16>(393216u64, 0i16),
         pawn_corr: Vec.filled<i32>(32768u64, 0i32),
         non_pawn_w_corr: Vec.filled<i32>(32768u64, 0i32),
         non_pawn_b_corr: Vec.filled<i32>(32768u64, 0i32),
         minor_corr: Vec.filled<i32>(32768u64, 0i32),
         major_corr: Vec.filled<i32>(32768u64, 0i32),
-        cont_corr: Vec.filled<i32>(1536u64, 0i32),
+        cont_corr: Vec.filled<i32>(1664u64, 0i32),
         root_nodes: [0u64; 4096],
-        lmr_table,
+        ln_tab,
         online_w: Vec.filled<f32>(2u64 * NN_MAX_LATENT, 0.0f32),
-        latent_stack: Vec.filled<f32>(MAX_PLY * NN_MAX_LATENT, 0.0f32),
+        latent_stack: Vec.filled<f32>((MAX_PLY + 2u64) * NN_MAX_LATENT, 0.0f32),
         latent_valid: [false; 128],
-        policy_from: Vec.filled<i16>(MAX_PLY * 64u64, 0i16),
-        policy_to: Vec.filled<i16>(MAX_PLY * 64u64, 0i16),
-        policy_u: Vec.filled<i16>(MAX_PLY * 256u64, 0i16),
-        policy_v: Vec.filled<i16>(MAX_PLY * 256u64, 0i16),
-        policy_r4: [false; 128],
-        policy_mean: [0i32; 128],
-        policy_valid: [false; 128],
+        leaf_gap: 0u64,
+        leaf_next: std.u64.MAX,
+        leaf_rng: thread_id * 7919u64 + 1u64,
+        leaf_buf: std.bytes.Bytes.with_capacity(64u64),
     }
 }
 
 pub fn SearchWorker.clear_heuristics(mut w: SearchWorker) {
     w.acc.clear_finny()
-    for i in 0..256u64 { w.killers[i] = MOVE_NONE }
+    for i in 0..264u64 { w.killers[i] = MOVE_NONE }
     for i in 0..4096u64 { w.countermoves[i] = MOVE_NONE }
-    for i in 0..8192u64 { w.history[i] = 0i32 }
-    for i in 0..4608u64 { w.cap_history[i] = 0i32 }
-    for i in 0..589824u64 { w.cont_history[i] = 0i16 }
+    for i in 0..32768u64 { w.history[i] = 0i16 }
+    for i in 0..4608u64 { w.cap_history[i] = 0i16 }
+    for i in 0..CONT_LEN { w.cont_history[i] = 0i16 }
+    for i in 0..393216u64 { w.pawn_history[i] = 0i16 }
     for i in 0..32768u64 { w.pawn_corr[i] = 0i32 }
     for i in 0..32768u64 { w.non_pawn_w_corr[i] = 0i32 }
     for i in 0..32768u64 { w.non_pawn_b_corr[i] = 0i32 }
     for i in 0..32768u64 { w.minor_corr[i] = 0i32 }
     for i in 0..32768u64 { w.major_corr[i] = 0i32 }
-    for i in 0..1536u64 { w.cont_corr[i] = 0i32 }
+    for i in 0..1664u64 { w.cont_corr[i] = 0i32 }
     for i in 0..(2u64 * NN_MAX_LATENT) { w.online_w[i] = 0.0f32 }
 }
 
@@ -211,15 +198,14 @@ pub fn SearchWorker.decay_online_weights(mut w: SearchWorker) {
     }
 }
 
-// Unified position evaluation: uses SIMD CrimsonNet if loaded, else bootstrap HCE
 @inline(always)
-fn eval_pos(mut w: SearchWorker, b: Board, ply: u64, att: AttackTables, net: CrimsonNet, need_aux: bool) -> EvalOutput {
+pub fn eval_pos(mut w: SearchWorker, b: Board, ply: u64, att: AttackTables, net: CrimsonNet, need_aux: bool) -> EvalOutput {
     if net.loaded {
         acc_ensure(mut w.acc, net, b, ply)
         let a_off = ply * NN_MAX_FT_OUT
         let z_off = ply * NN_MAX_LATENT
         let o_off = b.side.to_u64() * NN_MAX_LATENT
-        let out = nnue_evaluate(
+        nnue_evaluate(
             net,
             w.acc.white.view_of()[a_off..(a_off + net.ft_out)],
             w.acc.black.view_of()[a_off..(a_off + net.ft_out)],
@@ -230,46 +216,28 @@ fn eval_pos(mut w: SearchWorker, b: Board, ply: u64, att: AttackTables, net: Cri
             mut w.latent_stack.slice_mut(z_off, z_off + NN_MAX_LATENT),
             need_aux,
         )
-        w.latent_valid[ply] = need_aux
-        out
     } else {
-        w.latent_valid[ply] = false
         evaluate_bootstrap(b, att)
     }
 }
 
-// Insight #3: Perspective-split Bounded NLMS online ridge update on search-tree fast weights
-@inline(always)
-fn update_online_adapt(mut w: SearchWorker, side: u8, l2_dim: u64, ply: u64, err_cp: i32, depth: i32) {
-    if !w.flags.use_online_adapt || !w.latent_valid[ply] || depth < 4i32 {
-        return
-    }
-    let z_off = ply * NN_MAX_LATENT
-    let o_off = side.to_u64() * NN_MAX_LATENT
-    let norm2: f32 = 1.0f32
-    for j in 0..l2_dim {
-        let z = w.latent_stack[z_off + j]
-        norm2 += z * z
-    }
-    let clamped_err = std.num.clamp<i32>(err_cp, -200i32, 200i32).to_f32()
-    let d_w = std.num.min<i32>(depth, 10i32).to_f32()
-    let lr = (0.015f32 * d_w) / norm2
-    for j in 0..l2_dim {
-        let z = w.latent_stack[z_off + j]
-        let nw = w.online_w[o_off + j] * 0.996f32 + lr * clamped_err * z
-        w.online_w[o_off + j] = if nw > 35.0f32 { 35.0f32 } else if nw < -35.0f32 { -35.0f32 } else { nw }
-    }
+@inline(never)
+@overflow(wrap)
+fn sample_leaf(mut w: SearchWorker, b: Board, att: AttackTables, score: i32, ply: u64) {
+    w.leaf_next = w.nodes + 1u64 + splitmix64(mut w.leaf_rng) % (w.leaf_gap * 2u64)
+    let s = pack_sample(b, att, score, score, MOVE_NONE, true, false, ply)
+    serialize_sample(s, 1u8, mut w.leaf_buf)
 }
 
 @inline(always)
 fn check_stop(mut w: SearchWorker, stop_flag: std.sync.Atomic<bool>) -> bool {
     if w.stopped { return true }
-    if (w.nodes & 2047u64) == 0u64 {
+    if w.limits.max_nodes > 0u64 && w.nodes >= w.limits.max_nodes {
+        w.stopped = true
+        return true
+    }
+    if (w.nodes & 1023u64) == 0u64 {
         if stop_flag.load(std.sync.Ordering.Relaxed) {
-            w.stopped = true
-            return true
-        }
-        if w.limits.max_nodes > 0u64 && w.nodes >= w.limits.max_nodes {
             w.stopped = true
             return true
         }
@@ -284,279 +252,349 @@ fn check_stop(mut w: SearchWorker, stop_flag: std.sync.Atomic<bool>) -> bool {
     false
 }
 
-@inline(always)
-@overflow(wrap)
-fn hist_gravity(old: i32, bonus: i32, max_val: i32) -> i32 {
-    let clamped = std.num.clamp<i32>(bonus, -max_val, max_val)
-    let abs_c = if clamped < 0i32 { -clamped } else { clamped }
-    old + clamped - (old * abs_c) / max_val
+// ---------------------------------------------------------------------------------------------------------------------
+// Threats: which of our squares does the opponent hit, and with how cheap a piece?
+
+@derive(Copy)
+struct Threats {
+    all: u64,
+    pawn: u64,
+    minor: u64,   // attacked by a pawn, knight or bishop
+    rook: u64,    // attacked by anything cheaper than a queen
 }
 
 @inline(always)
 @overflow(wrap)
-fn update_quiet_history(mut w: SearchWorker, side: u8, pc: u8, m: u32, ply: u64, bonus: i32) {
+fn threats_by(b: Board, side: u8, att: AttackTables) -> Threats {
+    let base = side.to_u64() * 6u64
+    let occ = b.occ[2]
+    let p = b.pieces[base]
+    let pawn = if side == WHITE {
+        ((p & 0xfefefefefefefefeu64) << 7u64) | ((p & 0x7f7f7f7f7f7f7f7fu64) << 9u64)
+    } else {
+        ((p & 0xfefefefefefefefeu64) >> 9u64) | ((p & 0x7f7f7f7f7f7f7f7fu64) >> 7u64)
+    }
+    let minor = pawn
+    let n = b.pieces[base + 1u64]
+    while n != 0u64 { minor |= att.knight[pop_lsb(mut n)] }
+    let d = b.pieces[base + 2u64]
+    while d != 0u64 { minor |= att.bishop_attacks(pop_lsb(mut d), occ) }
+    let rook = minor
+    let r = b.pieces[base + 3u64]
+    while r != 0u64 { rook |= att.rook_attacks(pop_lsb(mut r), occ) }
+    let all = rook | att.king[b.king_sq[side.to_u64()].to_u64()]
+    let q = b.pieces[base + 4u64]
+    while q != 0u64 { all |= att.queen_attacks(pop_lsb(mut q), occ) }
+    Threats { all, pawn, minor, rook }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// History tables
+
+@inline(always)
+@overflow(wrap)
+fn grav(old: i16, bonus: i32) -> i16 {
+    let o = old.to_i32()
+    let a = if bonus < 0i32 { -bonus } else { bonus }
+    (o + bonus - (o * a) / 16384i32).to_i16()
+}
+
+@inline(always)
+@overflow(wrap)
+fn hist_index(side: u8, thr: u64, m: u32) -> u64 {
     let from = move_from(m)
     let to = move_to(m)
-    let idx = side.to_u64() * 4096u64 + from * 64u64 + to
-    w.history[idx] = hist_gravity(w.history[idx], bonus, 16384i32)
-
-    let cur_pt_sq = pc.to_u64() * 64u64 + to
-    if ply >= 1u64 {
-        let prev_pc = w.piece_stack[ply - 1u64]
-        let prev_m = w.move_stack[ply - 1u64]
-        if prev_pc != NO_PIECE && prev_m != MOVE_NONE {
-            let cidx = (prev_pc.to_u64() * 64u64 + move_to(prev_m)) * 768u64 + cur_pt_sq
-            w.cont_history[cidx] = hist_gravity(w.cont_history[cidx].to_i32(), bonus, 16384i32).to_i16()
-        }
-    }
-    if ply >= 2u64 {
-        let prev2_pc = w.piece_stack[ply - 2u64]
-        let prev2_m = w.move_stack[ply - 2u64]
-        if prev2_pc != NO_PIECE && prev2_m != MOVE_NONE {
-            let cidx = (prev2_pc.to_u64() * 64u64 + move_to(prev2_m)) * 768u64 + cur_pt_sq
-            w.cont_history[cidx] = hist_gravity(w.cont_history[cidx].to_i32(), bonus / 2i32, 16384i32).to_i16()
-        }
-    }
-    if ply >= 4u64 {
-        let prev4_pc = w.piece_stack[ply - 4u64]
-        let prev4_m = w.move_stack[ply - 4u64]
-        if prev4_pc != NO_PIECE && prev4_m != MOVE_NONE {
-            let cidx = (prev4_pc.to_u64() * 64u64 + move_to(prev4_m)) * 768u64 + cur_pt_sq
-            w.cont_history[cidx] = hist_gravity(w.cont_history[cidx].to_i32(), bonus / 4i32, 16384i32).to_i16()
-        }
-    }
+    ((side.to_u64() * 2u64 + ((thr >> from) & 1u64)) * 2u64 + ((thr >> to) & 1u64)) * 4096u64 + from * 64u64 + to
 }
 
 @inline(always)
 @overflow(wrap)
-fn get_policy_logit(w: SearchWorker, side: u8, ksq: u8, m: u32, ply: u64) -> i32 {
-    if w.flags.use_policy_head && w.policy_valid[ply] {
-        let flip = if side == BLACK { 56u64 } else { 0u64 }
-        let ksq_rel = ksq.to_u64() ^ flip
-        let mirror = if (ksq_rel & 7u64) >= 4u64 { 7u64 } else { 0u64 }
-        let from = (move_from(m) ^ flip) ^ mirror
-        let to = (move_to(m) ^ flip) ^ mirror
-        let base = w.policy_from[ply * 64u64 + from].to_i32() + w.policy_to[ply * 64u64 + to].to_i32()
-        if w.policy_r4[ply] {
-            let p256 = ply * 256u64
-            let dot = w.policy_u[p256 + from].to_i32() * w.policy_v[p256 + to].to_i32()
-                + w.policy_u[p256 + 64u64 + from].to_i32() * w.policy_v[p256 + 64u64 + to].to_i32()
-                + w.policy_u[p256 + 128u64 + from].to_i32() * w.policy_v[p256 + 128u64 + to].to_i32()
-                + w.policy_u[p256 + 192u64 + from].to_i32() * w.policy_v[p256 + 192u64 + to].to_i32()
-            base + (dot >> 6i32)
-        } else {
-            base
-        }
-    } else {
-        0i32
-    }
+fn victim_type(b: Board, m: u32) -> u8 {
+    let v = b.mailbox[move_to(m)]
+    if v != NO_PIECE { piece_type(v) } else { PT_PAWN }
 }
 
 @inline(always)
 @overflow(wrap)
-fn get_quiet_history(w: SearchWorker, side: u8, pc: u8, m: u32, ply: u64) -> i32 {
-    let from = move_from(m)
-    let to = move_to(m)
-    let s = w.history[side.to_u64() * 4096u64 + from * 64u64 + to]
-    let cur_pt_sq = pc.to_u64() * 64u64 + to
-    if ply >= 1u64 {
-        let prev_pc = w.piece_stack[ply - 1u64]
-        let prev_m = w.move_stack[ply - 1u64]
-        if prev_pc != NO_PIECE && prev_m != MOVE_NONE {
-            let cidx = (prev_pc.to_u64() * 64u64 + move_to(prev_m)) * 768u64 + cur_pt_sq
-            s += w.cont_history[cidx].to_i32()
-        }
-    }
-    if ply >= 2u64 {
-        let prev2_pc = w.piece_stack[ply - 2u64]
-        let prev2_m = w.move_stack[ply - 2u64]
-        if prev2_pc != NO_PIECE && prev2_m != MOVE_NONE {
-            let cidx = (prev2_pc.to_u64() * 64u64 + move_to(prev2_m)) * 768u64 + cur_pt_sq
-            s += w.cont_history[cidx].to_i32() / 2i32
-        }
-    }
-    if ply >= 4u64 {
-        let prev4_pc = w.piece_stack[ply - 4u64]
-        let prev4_m = w.move_stack[ply - 4u64]
-        if prev4_pc != NO_PIECE && prev4_m != MOVE_NONE {
-            let cidx = (prev4_pc.to_u64() * 64u64 + move_to(prev4_m)) * 768u64 + cur_pt_sq
-            s += w.cont_history[cidx].to_i32() / 4i32
-        }
-    }
-    s
+fn cap_index(pc: u8, m: u32, victim: u8) -> u64 {
+    (pc.to_u64() * 64u64 + move_to(m)) * 6u64 + victim.to_u64()
+}
+
+// Combined quiet-move statistic in "one table = +/-16384" units.
+@inline(always)
+@overflow(wrap)
+fn quiet_stat(w: SearchWorker, hidx: u64, pcto: u64, ph: u64, sp: u64) -> i32 {
+    (w.history[hidx].to_i32() * w.prm[P_HW_MAIN]
+        + w.cont_history[w.ss_cont[sp - 1u64] + pcto].to_i32() * w.prm[P_HW_C1]
+        + w.cont_history[w.ss_cont[sp - 2u64] + pcto].to_i32() * w.prm[P_HW_C2]
+        + w.cont_history[w.ss_cont[sp - 4u64] + pcto].to_i32() * w.prm[P_HW_C4]
+        + w.pawn_history[ph + pcto].to_i32() * w.prm[P_HW_PAWN]) / 1024i32
 }
 
 @inline(always)
 @overflow(wrap)
-fn get_quiet_score(w: SearchWorker, side: u8, ksq: u8, pc: u8, m: u32, ply: u64) -> i32 {
-    // Insight #4: Legal-quiet-centered Factorized Neural Policy Prior boosts quiet move ordering
-    let pl_rel = if w.flags.use_policy_head && w.policy_valid[ply] {
-        get_policy_logit(w, side, ksq, m, ply) - w.policy_mean[ply]
-    } else {
-        0i32
-    }
-    get_quiet_history(w, side, pc, m, ply) + pl_rel * 8i32
+fn update_cont(mut w: SearchWorker, pcto: u64, sp: u64, bonus: i32) {
+    let i1 = w.ss_cont[sp - 1u64] + pcto
+    w.cont_history[i1] = grav(w.cont_history[i1], bonus)
+    let i2 = w.ss_cont[sp - 2u64] + pcto
+    w.cont_history[i2] = grav(w.cont_history[i2], bonus)
+    let i4 = w.ss_cont[sp - 4u64] + pcto
+    w.cont_history[i4] = grav(w.cont_history[i4], bonus / 2i32)
 }
 
 @inline(always)
 @overflow(wrap)
-fn correction_bonus(w: SearchWorker, b: Board, ply: u64) -> i32 {
-    let c = b.side.to_u64()
-    let pidx = c * 16384u64 + (b.pawn_hash & 16383u64)
-    let npw = c * 16384u64 + (b.non_pawn_hash[0] & 16383u64)
-    let npb = c * 16384u64 + (b.non_pawn_hash[1] & 16383u64)
-    let midx = c * 16384u64 + (b.minor_hash & 16383u64)
-    let jidx = c * 16384u64 + (b.major_hash & 16383u64)
-    // Normalized 6-way correction sum (total weight = 20/8 = 2.5x, zero over-correction!)
-    let sum = w.pawn_corr[pidx] * 5i32
-        + w.non_pawn_w_corr[npw] * 3i32
-        + w.non_pawn_b_corr[npb] * 3i32
-        + w.minor_corr[midx] * 3i32
-        + w.major_corr[jidx] * 3i32
-    if ply >= 1u64 {
-        let ppc = w.piece_stack[ply - 1u64]
-        let pm = w.move_stack[ply - 1u64]
-        if ppc != NO_PIECE && pm != MOVE_NONE {
-            let cidx = c * 768u64 + ppc.to_u64() * 64u64 + move_to(pm)
-            sum += w.cont_corr[cidx] * 3i32
-        }
-    }
-    sum / 2048i32
+fn update_quiet(mut w: SearchWorker, hidx: u64, pcto: u64, ph: u64, sp: u64, bonus: i32) {
+    w.history[hidx] = grav(w.history[hidx], bonus)
+    w.pawn_history[ph + pcto] = grav(w.pawn_history[ph + pcto], bonus)
+    update_cont(mut w, pcto, sp, bonus)
 }
 
 @inline(always)
 @overflow(wrap)
-fn update_correction(mut w: SearchWorker, b: Board, ply: u64, diff: i32, depth: i32) {
-    let c = b.side.to_u64()
-    let weight = std.num.min<i32>(depth * depth + 2i32 * depth + 1i32, 128i32)
-    let scaled_diff = std.num.clamp<i32>(diff * 256i32, -8192i32, 8192i32)
-    let pidx = c * 16384u64 + (b.pawn_hash & 16383u64)
-    w.pawn_corr[pidx] = std.num.clamp<i32>((w.pawn_corr[pidx] * (256i32 - weight) + scaled_diff * weight) / 256i32, -16384i32, 16384i32)
-    let npw = c * 16384u64 + (b.non_pawn_hash[0] & 16383u64)
-    w.non_pawn_w_corr[npw] = std.num.clamp<i32>((w.non_pawn_w_corr[npw] * (256i32 - weight) + scaled_diff * weight) / 256i32, -16384i32, 16384i32)
-    let npb = c * 16384u64 + (b.non_pawn_hash[1] & 16383u64)
-    w.non_pawn_b_corr[npb] = std.num.clamp<i32>((w.non_pawn_b_corr[npb] * (256i32 - weight) + scaled_diff * weight) / 256i32, -16384i32, 16384i32)
-    let midx = c * 16384u64 + (b.minor_hash & 16383u64)
-    w.minor_corr[midx] = std.num.clamp<i32>((w.minor_corr[midx] * (256i32 - weight) + scaled_diff * weight) / 256i32, -16384i32, 16384i32)
-    let jidx = c * 16384u64 + (b.major_hash & 16383u64)
-    w.major_corr[jidx] = std.num.clamp<i32>((w.major_corr[jidx] * (256i32 - weight) + scaled_diff * weight) / 256i32, -16384i32, 16384i32)
-    if ply >= 1u64 {
-        let ppc = w.piece_stack[ply - 1u64]
-        let pm = w.move_stack[ply - 1u64]
-        if ppc != NO_PIECE && pm != MOVE_NONE {
-            let cidx = c * 768u64 + ppc.to_u64() * 64u64 + move_to(pm)
-            w.cont_corr[cidx] = std.num.clamp<i32>((w.cont_corr[cidx] * (256i32 - weight) + scaled_diff * weight) / 256i32, -16384i32, 16384i32)
-        }
-    }
+fn stat_bonus(w: SearchWorker, depth: i32) -> i32 {
+    std.num.clamp<i32>(w.prm[P_HB_MUL] * depth + w.prm[P_HB_OFF], 0i32, w.prm[P_HB_MAX])
 }
 
 @inline(always)
 @overflow(wrap)
-fn score_moves_range(
-    mut w: SearchWorker,
-    b: Board,
-    opp_p_att: u64,
+fn stat_malus(w: SearchWorker, depth: i32) -> i32 {
+    std.num.clamp<i32>(w.prm[P_HM_MUL] * depth + w.prm[P_HM_OFF], 0i32, w.prm[P_HM_MAX])
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Evaluation correction. Six hashed views of the position each keep a running estimate of how wrong the network has
+// been. All six are trained on the error that remains after correction, so their sum converges to the true error.
+
+@inline(always)
+@overflow(wrap)
+fn correction(w: SearchWorker, b: Board, sp: u64) -> i32 {
+    let c = b.side.to_u64() * 16384u64
+    let cc = b.side.to_u64() * 832u64 + w.ss_cont[sp - 1u64] / 768u64
+    (w.pawn_corr[c + (b.pawn_hash & CORR_MASK)] * w.prm[P_COR_PAWN]
+        + (w.non_pawn_w_corr[c + (b.non_pawn_hash[0] & CORR_MASK)] + w.non_pawn_b_corr[c + (b.non_pawn_hash[1] & CORR_MASK)]) * w.prm[P_COR_NP]
+        + w.minor_corr[c + (b.minor_hash & CORR_MASK)] * w.prm[P_COR_MIN]
+        + w.major_corr[c + (b.major_hash & CORR_MASK)] * w.prm[P_COR_MAJ]
+        + w.cont_corr[cc] * w.prm[P_COR_CONT]) / 131072i32
+}
+
+@inline(always)
+@overflow(wrap)
+fn corr_step(old: i32, bonus: i32) -> i32 {
+    let a = if bonus < 0i32 { -bonus } else { bonus }
+    old + bonus - (old * a) / 16384i32
+}
+
+@inline(always)
+@overflow(wrap)
+fn update_correction(mut w: SearchWorker, b: Board, sp: u64, residual: i32, depth: i32) {
+    let c = b.side.to_u64() * 16384u64
+    let r = std.num.clamp<i32>(residual, -600i32, 600i32)
+    let bonus = std.num.clamp<i32>(r * (std.num.min<i32>(depth, 14i32) + 1i32) * w.prm[P_COR_RATE] / 64i32, -4096i32, 4096i32)
+    let i1 = c + (b.pawn_hash & CORR_MASK)
+    w.pawn_corr[i1] = corr_step(w.pawn_corr[i1], bonus)
+    let i2 = c + (b.non_pawn_hash[0] & CORR_MASK)
+    w.non_pawn_w_corr[i2] = corr_step(w.non_pawn_w_corr[i2], bonus)
+    let i3 = c + (b.non_pawn_hash[1] & CORR_MASK)
+    w.non_pawn_b_corr[i3] = corr_step(w.non_pawn_b_corr[i3], bonus)
+    let i4 = c + (b.minor_hash & CORR_MASK)
+    w.minor_corr[i4] = corr_step(w.minor_corr[i4], bonus)
+    let i5 = c + (b.major_hash & CORR_MASK)
+    w.major_corr[i5] = corr_step(w.major_corr[i5], bonus)
+    let i6 = b.side.to_u64() * 832u64 + w.ss_cont[sp - 1u64] / 768u64
+    w.cont_corr[i6] = corr_step(w.cont_corr[i6], bonus)
+}
+
+@inline(always)
+@overflow(wrap)
+fn adjust_eval(raw: i32, corr: i32, halfmove: u8) -> i32 {
+    // Fade towards a draw as the fifty-move counter runs, then apply the learned correction.
+    std.num.clamp<i32>((raw * (200i32 - halfmove.to_i32())) / 200i32 + corr, -SCORE_MATE_IN_MAX + 1i32, SCORE_MATE_IN_MAX - 1i32)
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Staged move picker: TT move, winning captures, quiets, losing captures. Each stage is generated only when reached.
+
+const ST_TT: u8 = 0u8
+const ST_GEN_NOISY: u8 = 1u8
+const ST_NOISY: u8 = 2u8
+const ST_GEN_QUIET: u8 = 3u8
+const ST_QUIET: u8 = 4u8
+const ST_LOSING: u8 = 5u8
+
+@derive(Copy)
+struct Picker {
+    stage: u8,
     tt_move: u32,
-    ply: u64,
-    att: AttackTables,
-    start_idx: u64,
-) {
-    let side = b.side
-    let k1 = w.killers[ply * 2u64]
-    let k2 = w.killers[ply * 2u64 + 1u64]
-    let cm = if ply >= 1u64 && w.move_stack[ply - 1u64] != MOVE_NONE {
-        let pm = w.move_stack[ply - 1u64]
-        w.countermoves[move_from(pm) * 64u64 + move_to(pm)]
-    } else {
-        MOVE_NONE
-    }
-
-    let n = w.move_lists[ply].len
-    let ksq = b.king_sq[side.to_u64()]
-    let use_pol = w.flags.use_policy_head && w.policy_valid[ply]
-    let pl_cache: [i32; 256] = [0i32; 256]
-    if use_pol {
-        let p_sum: i32 = 0i32
-        let p_cnt: i32 = 0i32
-        for i in start_idx..n {
-            let m = w.move_lists[ply].moves[i]
-            if !move_is_capture(m) && !move_is_promo(m) {
-                let lg = get_policy_logit(w, side, ksq, m, ply)
-                pl_cache[i] = lg
-                p_sum += lg
-                p_cnt += 1i32
-            }
-        }
-        w.policy_mean[ply] = if p_cnt > 0i32 { p_sum / p_cnt } else { 0i32 }
-    } else {
-        w.policy_mean[ply] = 0i32
-    }
-
-    let pmean = w.policy_mean[ply]
-    for i in start_idx..n {
-        let m = w.move_lists[ply].moves[i]
-        if m == tt_move {
-            w.move_lists[ply].scores[i] = 20000000i32
-        } else if move_is_capture(m) || move_is_promo(m) {
-            let from = move_from(m)
-            let to = move_to(m)
-            let pc = b.mailbox[from]
-            let victim_pt = if move_flag(m) == MF_EP {
-                PT_PAWN
-            } else if b.mailbox[to] != NO_PIECE {
-                piece_type(b.mailbox[to])
-            } else {
-                PT_PAWN
-            }
-            let mvv_lva = see_val(victim_pt) * 16i32 - see_val(piece_type(pc))
-            let ch = w.cap_history[(pc.to_u64() * 64u64 + to) * 6u64 + victim_pt.to_u64()]
-            if see_ge(b, m, 0i32, att) {
-                w.move_lists[ply].scores[i] = 10000000i32 + mvv_lva + ch
-            } else {
-                w.move_lists[ply].scores[i] = -1000000i32 + mvv_lva + ch
-            }
-        } else if m == k1 {
-            w.move_lists[ply].scores[i] = 9000000i32
-        } else if m == k2 {
-            w.move_lists[ply].scores[i] = 8000000i32
-        } else if m == cm {
-            w.move_lists[ply].scores[i] = 7000000i32
-        } else {
-            let from = move_from(m)
-            let to = move_to(m)
-            let pc = b.mailbox[from]
-            let s = get_quiet_history(w, side, pc, m, ply) + (if use_pol { (pl_cache[i] - pmean) * 14i32 } else { 0i32 })
-            if piece_type(pc) != PT_PAWN && piece_type(pc) != PT_KING {
-                let from_att = (opp_p_att & (1u64 << from)) != 0u64
-                let to_att = (opp_p_att & (1u64 << to)) != 0u64
-                if from_att && !to_att { s += 1600i32 }
-                else if to_att { s -= 1600i32 }
-            }
-            w.move_lists[ply].scores[i] = s
-        }
-    }
+    i: u64,
+    n: u64,
+    bad: u64,          // losing captures are parked at the front of the noisy list
+    bi: u64,
+    skip_quiets: bool,
 }
 
 @inline(always)
-fn pick_next_move(mut ml: MoveList, start: u64) -> u32 {
+fn pick_best(mut ml: MoveList, start: u64) -> u32 {
     let best_i = start
     let best_s = ml.scores[start]
-    for i in (start + 1u64)..ml.len {
+    let n = ml.len
+    for i in (start + 1u64)..n {
         if ml.scores[i] > best_s {
             best_s = ml.scores[i]
             best_i = i
         }
     }
+    let m = ml.moves[best_i]
     if best_i != start {
-        let tm = ml.moves[start]
-        let ts = ml.scores[start]
-        ml.moves[start] = ml.moves[best_i]
-        ml.scores[start] = ml.scores[best_i]
-        ml.moves[best_i] = tm
-        ml.scores[best_i] = ts
+        ml.moves[best_i] = ml.moves[start]
+        ml.scores[best_i] = ml.scores[start]
+        ml.moves[start] = m
+        ml.scores[start] = best_s
     }
-    ml.moves[start]
+    m
 }
+
+@inline(always)
+@overflow(wrap)
+fn score_noisy(mut w: SearchWorker, b: Board, ply: u64) {
+    let n = w.move_lists[ply].len
+    for i in 0..n {
+        let m = w.move_lists[ply].moves[i]
+        let v = victim_type(b, m)
+        let s = w.cap_history[cap_index(b.mailbox[move_from(m)], m, v)].to_i32()
+        if move_is_capture(m) { s += see_val(v) * 16i32 }
+        if move_is_promo(m) { s += if move_promo_pt(m) == PT_QUEEN { 14000i32 } else { -20000i32 } }
+        w.move_lists[ply].scores[i] = s
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+fn score_quiets(mut w: SearchWorker, b: Board, thr: Threats, ph: u64, ply: u64) {
+    let sp = ply + SS
+    let k1 = w.killers[ply * 2u64]
+    let k2 = w.killers[ply * 2u64 + 1u64]
+    let pm = w.ss_move[sp - 1u64]
+    let cm = if pm != MOVE_NONE { w.countermoves[(pm & 4095u32).to_u64()] } else { MOVE_NONE }
+    let kb = w.prm[P_ORD_KILL]
+    let esc = w.prm[P_ORD_ESC]
+    let ent = w.prm[P_ORD_ENT]
+    let n = w.quiet_lists[ply].len
+    for i in 0..n {
+        let m = w.quiet_lists[ply].moves[i]
+        if move_is_promo(m) {
+            w.quiet_lists[ply].scores[i] = -10000000i32
+            continue
+        }
+        let from = move_from(m)
+        let to = move_to(m)
+        let pc = b.mailbox[from]
+        let s = quiet_stat(w, hist_index(b.side, thr.all, m), pc.to_u64() * 64u64 + to, ph, sp)
+        let pt = piece_type(pc)
+        let danger = if pt == PT_KNIGHT || pt == PT_BISHOP { thr.pawn } else if pt == PT_ROOK { thr.minor } else if pt == PT_QUEEN { thr.rook } else { 0u64 }
+        if ((danger >> from) & 1u64) != 0u64 { s += esc }
+        if ((danger >> to) & 1u64) != 0u64 { s -= ent }
+        if m == k1 { s += kb }
+        else if m == k2 { s += (kb * 3i32) / 4i32 }
+        if m == cm { s += kb / 2i32 }
+        w.quiet_lists[ply].scores[i] = s
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+fn next_move(mut w: SearchWorker, mut pk: Picker, b: Board, thr: Threats, ph: u64, ply: u64, att: AttackTables) -> u32 {
+    while true {
+        if pk.stage == ST_QUIET {
+            if pk.skip_quiets || pk.i >= pk.n {
+                pk.stage = ST_LOSING
+                continue
+            }
+            let m = pick_best(mut w.quiet_lists[ply], pk.i)
+            pk.i += 1u64
+            if m == pk.tt_move { continue }
+            return m
+        }
+        if pk.stage == ST_NOISY {
+            if pk.i >= pk.n {
+                pk.stage = ST_GEN_QUIET
+                continue
+            }
+            let m = pick_best(mut w.move_lists[ply], pk.i)
+            pk.i += 1u64
+            if m == pk.tt_move { continue }
+            if !see_ge(b, m, 0i32, att) {
+                w.move_lists[ply].moves[pk.bad] = m
+                pk.bad += 1u64
+                continue
+            }
+            return m
+        }
+        if pk.stage == ST_TT {
+            pk.stage = ST_GEN_NOISY
+            if pk.tt_move != MOVE_NONE { return pk.tt_move }
+            continue
+        }
+        if pk.stage == ST_GEN_NOISY {
+            gen_moves(b, att, GEN_NOISY, mut w.move_lists[ply])
+            score_noisy(mut w, b, ply)
+            pk.i = 0u64
+            pk.n = w.move_lists[ply].len
+            pk.stage = ST_NOISY
+            continue
+        }
+        if pk.stage == ST_GEN_QUIET {
+            if pk.skip_quiets {
+                pk.stage = ST_LOSING
+                continue
+            }
+            gen_moves(b, att, GEN_QUIET, mut w.quiet_lists[ply])
+            score_quiets(mut w, b, thr, ph, ply)
+            pk.i = 0u64
+            pk.n = w.quiet_lists[ply].len
+            pk.stage = ST_QUIET
+            continue
+        }
+        if pk.bi >= pk.bad { return MOVE_NONE }
+        let m = w.move_lists[ply].moves[pk.bi]
+        pk.bi += 1u64
+        return m
+    }
+    MOVE_NONE
+}
+
+// Castling and en-passant hash moves are rare, so they are checked against the full legal list.
+@inline(always)
+fn tt_move_is_legal(mut w: SearchWorker, b: Board, m: u32, ply: u64, att: AttackTables) -> bool {
+    if m == MOVE_NONE { return false }
+    let f = move_flag(m)
+    if f == MF_CASTLE_K || f == MF_CASTLE_Q || f == MF_EP {
+        gen_moves(b, att, GEN_ALL, mut w.quiet_lists[ply])
+        let n = w.quiet_lists[ply].len
+        for i in 0..n {
+            if w.quiet_lists[ply].moves[i] == m { return true }
+        }
+        return false
+    }
+    is_legal_tt_move(b, m, att)
+}
+
+@inline(always)
+@overflow(wrap)
+fn set_move(mut w: SearchWorker, sp: u64, m: u32, pcto: u64, hidx: u64) {
+    w.ss_move[sp] = m
+    w.ss_cont[sp] = pcto * 768u64
+    w.ss_hidx[sp] = hidx
+}
+
+@inline(always)
+@overflow(wrap)
+fn draw_score(nodes: u64) -> i32 {
+    // One centipawn of noise keeps the search from treating every repetition as the same dead end.
+    1i32 - (nodes & 2u64).to_i32()
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
 
 @overflow(wrap)
 fn qsearch(
@@ -579,86 +617,101 @@ fn qsearch(
     if ply.to_i32() > w.seldepth {
         w.seldepth = ply.to_i32()
     }
-    if ply >= MAX_PLY - 1u64 {
-        return eval_pos(mut w, b, ply, att, net, false).score
-    }
     if b.is_repetition_or_50() || b.is_insufficient_material() {
-        return 0i32
+        return draw_score(w.nodes)
+    }
+    if ply >= MAX_PLY - 2u64 {
+        return if in_chk { 0i32 } else { eval_pos(mut w, b, ply, att, net, false).score }
     }
 
+    let sp = ply + SS
     let alpha = alpha_in
+    let is_pv = beta - alpha_in > 1i32
 
     let ttp = tt.probe(b.hash, ply.to_i32())
-    if ttp.hit {
-        if ttp.bound == TT_EXACT { return ttp.score }
-        if ttp.bound == TT_LOWER && ttp.score >= beta { return ttp.score }
-        if ttp.bound == TT_UPPER && ttp.score <= alpha { return ttp.score }
+    if !is_pv && ttp.hit && (ttp.bound & (if ttp.score >= beta { TT_LOWER } else { TT_UPPER })) != 0u8 {
+        return ttp.score
     }
 
     let raw_eval: i32 = SCORE_NONE
-    let stand_pat: i32 = -SCORE_INF
     let best_score: i32 = -SCORE_INF
+    let fut_base: i32 = -SCORE_INF
     if !in_chk {
-        raw_eval = if ttp.hit && ttp.static_eval != SCORE_NONE {
-            ttp.static_eval
-        } else {
-            let hm_scale = 200i32 - b.halfmove.to_i32()
-            (eval_pos(mut w, b, ply, att, net, false).score * hm_scale) / 200i32
+        raw_eval = if ttp.hit && ttp.static_eval != SCORE_NONE { ttp.static_eval } else { eval_pos(mut w, b, ply, att, net, false).score }
+        if w.nodes >= w.leaf_next && !ttp.hit { sample_leaf(mut w, b, att, raw_eval, ply) }
+        let ev = adjust_eval(raw_eval, correction(w, b, sp), b.halfmove)
+        w.ss_eval[sp] = ev
+        best_score = ev
+        if ttp.hit && (ttp.bound & (if ttp.score > ev { TT_LOWER } else { TT_UPPER })) != 0u8 {
+            best_score = ttp.score
         }
-        stand_pat = std.num.clamp<i32>(raw_eval + correction_bonus(w, b, ply), -SCORE_MATE_IN_MAX + 1i32, SCORE_MATE_IN_MAX - 1i32)
-        if stand_pat >= beta {
-            return stand_pat
+        if best_score >= beta {
+            if !ttp.hit {
+                tt.store(b.hash, MOVE_NONE, best_score, raw_eval, 0i32, TT_LOWER, false, ply.to_i32())
+            }
+            return best_score
         }
-        if stand_pat > alpha {
-            alpha = stand_pat
-        }
-        best_score = stand_pat
+        if best_score > alpha { alpha = best_score }
+        fut_base = ev + w.prm[P_QS_FUT]
+    } else {
+        w.ss_eval[sp] = SCORE_NONE
     }
 
-    let captures_only = !in_chk
-    gen_legal_moves(b, att, captures_only, mut w.move_lists[ply])
+    gen_moves(b, att, if in_chk { GEN_ALL } else { GEN_NOISY }, mut w.move_lists[ply])
     let n_moves = w.move_lists[ply].len
     if n_moves == 0u64 {
-        if in_chk {
-            return -SCORE_MATE + ply.to_i32()
-        }
-        return best_score
+        return if in_chk { -SCORE_MATE + ply.to_i32() } else { best_score }
     }
 
     for i in 0..n_moves {
         let m = w.move_lists[ply].moves[i]
-        if m == ttp.best_move {
-            w.move_lists[ply].scores[i] = 20000000i32
+        let pc = b.mailbox[move_from(m)]
+        w.move_lists[ply].scores[i] = if m == ttp.best_move {
+            100000000i32
         } else if move_is_capture(m) || move_is_promo(m) {
-            let to = move_to(m)
-            let vpt = if move_flag(m) == MF_EP { PT_PAWN } else if b.mailbox[to] != NO_PIECE { piece_type(b.mailbox[to]) } else { PT_PAWN }
-            w.move_lists[ply].scores[i] = 1000000i32 + see_val(vpt) * 16i32 - see_val(piece_type(b.mailbox[move_from(m)]))
+            let v = victim_type(b, m)
+            1000000i32 + see_val(v) * 16i32 + w.cap_history[cap_index(pc, m, v)].to_i32() + (if move_is_promo(m) { (if move_promo_pt(m) == PT_QUEEN { 14000i32 } else { -200000i32 }) } else { 0i32 })
         } else {
-            w.move_lists[ply].scores[i] = 0i32
+            let pcto = pc.to_u64() * 64u64 + move_to(m)
+            w.cont_history[w.ss_cont[sp - 1u64] + pcto].to_i32() + w.history[hist_index(b.side, 0u64, m)].to_i32()
         }
     }
 
     let best_move: u32 = MOVE_NONE
-    let orig_alpha = alpha_in
+    let quiet_evasions: i32 = 0i32
+    let see_floor = w.prm[P_QS_SEE]
 
     for i in 0..n_moves {
-        let m = pick_next_move(mut w.move_lists[ply], i)
+        let m = pick_best(mut w.move_lists[ply], i)
+        let is_quiet = !move_is_capture(m) && !move_is_promo(m)
+        let pc = b.mailbox[move_from(m)]
 
-        if !in_chk && !move_is_promo(m) {
-            let to = move_to(m)
-            let cap_val = if move_flag(m) == MF_EP { see_val(PT_PAWN) } else { see_val(piece_type(b.mailbox[to])) }
-            if stand_pat + cap_val + 180i32 < alpha {
-                continue
-            }
-            if !see_ge(b, m, 0i32, att) {
-                continue
+        if best_score > -SCORE_MATE_IN_MAX {
+            if in_chk {
+                if is_quiet && quiet_evasions >= 1i32 { continue }
+            } else {
+                if !move_is_promo(m) {
+                    let fut = fut_base + see_val(victim_type(b, m))
+                    if fut <= alpha {
+                        if fut > best_score { best_score = fut }
+                        continue
+                    }
+                    if fut_base <= alpha && !see_ge(b, m, 1i32, att) {
+                        if fut_base > best_score { best_score = fut_base }
+                        continue
+                    }
+                }
+                if !see_ge(b, m, see_floor, att) { continue }
             }
         }
+        if is_quiet { quiet_evasions += 1i32 }
 
         if net.loaded {
             acc_record_move(mut w.acc, ply, b, m, net.ft_buckets)
         }
+        set_move(mut w, sp, m, pc.to_u64() * 64u64 + move_to(m), NO_HIDX)
         let undo = b.do_move(m, z)
+        tt.warm(b.hash)
         let q_chk = b.in_check(att)
         let score = -qsearch(mut w, mut b, -beta, -alpha, ply + 1u64, q_chk, att, z, tt, net, stop_flag)
         b.undo_move(m, undo)
@@ -667,17 +720,15 @@ fn qsearch(
 
         if score > best_score {
             best_score = score
-            best_move = m
             if score > alpha {
+                best_move = m
                 alpha = score
-                if alpha >= beta {
-                    break
-                }
+                if alpha >= beta { break }
             }
         }
     }
 
-    let bound = if best_score >= beta { TT_LOWER } else if best_score > orig_alpha { TT_EXACT } else { TT_UPPER }
+    let bound = if best_score >= beta { TT_LOWER } else { TT_UPPER }
     tt.store(b.hash, best_move, best_score, raw_eval, 0i32, bound, false, ply.to_i32())
     best_score
 }
@@ -698,427 +749,305 @@ fn alphabeta(
     net: CrimsonNet,
     stop_flag: std.sync.Atomic<bool>,
 ) -> i32 {
+    if ply < MAX_PLY { w.pv_len[ply] = 0u64 }
+    if depth_in <= 0i32 && !(in_chk && w.prm[P_X_CHKEXT] == 1i32 && depth_in == 0i32) {
+        return qsearch(mut w, mut b, alpha_in, beta_in, ply, in_chk, att, z, tt, net, stop_flag)
+    }
     if check_stop(mut w, stop_flag) {
         return 0i32
     }
-
-    let is_root = ply == 0u64
-    let is_pv = (beta_in - alpha_in) > 1i32
-    w.pv_len[ply] = 0u64
-    w.policy_valid[ply] = false
-    w.latent_valid[ply] = false
-    if ply + 1u64 < MAX_PLY {
-        w.killers[(ply + 1u64) * 2u64] = MOVE_NONE
-        w.killers[(ply + 1u64) * 2u64 + 1u64] = MOVE_NONE
-    }
-
-    let depth = depth_in
-    if in_chk && ply < MAX_PLY - 4u64 {
-        depth += 1i32
-    }
-
-    if depth <= 0i32 {
-        return qsearch(mut w, mut b, alpha_in, beta_in, ply, in_chk, att, z, tt, net, stop_flag)
-    }
-
     w.nodes += 1u64
     if ply.to_i32() > w.seldepth {
         w.seldepth = ply.to_i32()
     }
 
-    if !is_root {
-        if b.is_repetition_or_50() || b.is_insufficient_material() {
-            return 0i32
-        }
-        if ply >= MAX_PLY - 1u64 {
-            return eval_pos(mut w, b, ply, att, net, false).score
-        }
-    }
-
+    let is_root = ply == 0u64
+    let is_pv = beta_in - alpha_in > 1i32
+    let sp = ply + SS
+    let depth = std.num.min<i32>(depth_in + (if in_chk { w.prm[P_X_CHKEXT] } else { 0i32 }), 100i32)
     let alpha = alpha_in
     let beta = beta_in
+
     if !is_root {
+        if b.is_repetition_or_50() || b.is_insufficient_material() {
+            return draw_score(w.nodes)
+        }
+        if ply >= MAX_PLY - 4u64 {
+            return if in_chk { 0i32 } else { eval_pos(mut w, b, ply, att, net, false).score }
+        }
         alpha = std.num.max<i32>(alpha, -SCORE_MATE + ply.to_i32())
         beta = std.num.min<i32>(beta, SCORE_MATE - ply.to_i32() - 1i32)
         if alpha >= beta { return alpha }
     }
+    w.killers[(ply + 1u64) * 2u64] = MOVE_NONE
+    w.killers[(ply + 1u64) * 2u64 + 1u64] = MOVE_NONE
 
     let excl = w.excluded[ply]
-    let ttp = if excl == MOVE_NONE { tt.probe(b.hash, ply.to_i32()) } else {
+    let has_excl = excl != MOVE_NONE
+    let ttp = if !has_excl { tt.probe(b.hash, ply.to_i32()) } else {
         TTProbe { hit: false, best_move: MOVE_NONE, score: SCORE_NONE, static_eval: SCORE_NONE, depth: 0i32, bound: TT_NONE, tt_pv: false }
     }
     let tt_pv = is_pv || (ttp.hit && ttp.tt_pv)
 
-    if !is_pv && excl == MOVE_NONE && ttp.hit && ttp.depth >= depth {
-        if ttp.bound == TT_EXACT { return ttp.score }
-        if ttp.bound == TT_LOWER && ttp.score >= beta { return ttp.score }
-        if ttp.bound == TT_UPPER && ttp.score <= alpha { return ttp.score }
+    if !is_pv && !has_excl && ttp.hit && ttp.depth >= depth && b.halfmove < 90u8
+        && (ttp.bound & (if ttp.score >= beta { TT_LOWER } else { TT_UPPER })) != 0u8 {
+        return ttp.score
     }
 
-    // Static evaluation + volatility (Insight #2) + L2 latent extraction (Insights #3 & #4)
-    let pure_eval: i32 = SCORE_NONE
-    let static_eval: i32 = SCORE_NONE
-    let vol: i32 = 60i32
+    // ---- Static evaluation ----
     let raw_eval: i32 = SCORE_NONE
+    let ev: i32 = SCORE_NONE         // corrected static evaluation
+    let est: i32 = SCORE_NONE        // the same, sharpened by whatever the hash table already proved
+    let corr: i32 = 0i32
     if in_chk {
-        w.eval_stack[ply] = SCORE_NONE
-        w.vol_stack[ply] = 140i32
+        w.ss_eval[sp] = SCORE_NONE
+    } else if has_excl {
+        ev = w.ss_eval[sp]
+        est = ev
     } else {
-        let ev = eval_pos(mut w, b, ply, att, net, true)
-        // 50-move rule draw-proximity scaling prevents shuffling away winning endgames
-        let hm_scale = 200i32 - b.halfmove.to_i32()
-        raw_eval = (ev.score * hm_scale) / 200i32
-        vol = if w.flags.use_volatility { ev.volatility } else { 60i32 }
-        pure_eval = std.num.clamp<i32>(raw_eval + correction_bonus(w, b, ply), -SCORE_MATE_IN_MAX + 1i32, SCORE_MATE_IN_MAX - 1i32)
-        // Store pure static eval (never polluted by shallow TT bounds) for accurate `improving` signal!
-        w.eval_stack[ply] = pure_eval
-        w.vol_stack[ply] = vol
-        static_eval = pure_eval
-        if ttp.hit && ttp.score != SCORE_NONE {
-            if (ttp.bound == TT_EXACT)
-                || (ttp.bound == TT_LOWER && ttp.score > static_eval)
-                || (ttp.bound == TT_UPPER && ttp.score < static_eval) {
-                static_eval = ttp.score
-            }
+        raw_eval = if ttp.hit && ttp.static_eval != SCORE_NONE && w.prm[P_X_TTEV] == 1i32 { ttp.static_eval } else { eval_pos(mut w, b, ply, att, net, true).score }
+        if w.nodes >= w.leaf_next && !ttp.hit { sample_leaf(mut w, b, att, raw_eval, ply) }
+        corr = correction(w, b, sp)
+        ev = adjust_eval(raw_eval, corr, b.halfmove)
+        w.ss_eval[sp] = ev
+        est = ev
+        if ttp.hit {
+            if (ttp.bound & (if ttp.score > ev { TT_LOWER } else { TT_UPPER })) != 0u8 { est = ttp.score }
+        } else {
+            tt.store(b.hash, MOVE_NONE, SCORE_NONE, raw_eval, 0i32, TT_NONE, tt_pv, ply.to_i32())
+        }
+        // The previous quiet move is good if our evaluation got worse because of it.
+        let ph1 = w.ss_hidx[sp - 1u64]
+        if ph1 != NO_HIDX && w.ss_eval[sp - 1u64] != SCORE_NONE && w.prm[P_X_EVD] == 1i32 {
+            let d = std.num.clamp<i32>((w.prm[P_EVD_OFF] - w.ss_eval[sp - 1u64] - ev) * w.prm[P_EVD_MUL], -1400i32, 1400i32)
+            w.history[ph1] = grav(w.history[ph1], d)
         }
     }
 
     let improving = if in_chk {
         false
-    } else if ply >= 2u64 && w.eval_stack[ply - 2u64] != SCORE_NONE {
-        pure_eval > w.eval_stack[ply - 2u64]
-    } else if ply >= 4u64 && w.eval_stack[ply - 4u64] != SCORE_NONE {
-        pure_eval > w.eval_stack[ply - 4u64]
+    } else if w.ss_eval[sp - 2u64] != SCORE_NONE {
+        ev > w.ss_eval[sp - 2u64]
+    } else if w.ss_eval[sp - 4u64] != SCORE_NONE {
+        ev > w.ss_eval[sp - 4u64]
     } else {
         false
     }
-    let vol_margin_adj = if w.flags.use_volatility { (vol - 60i32) / 2i32 } else { 0i32 }
+    let opp_worse = !in_chk && w.ss_eval[sp - 1u64] != SCORE_NONE && ev + w.ss_eval[sp - 1u64] > 1i32
 
-    if !is_pv && !in_chk && excl == MOVE_NONE {
-        // 1. Reverse Futility Pruning (Volatility-scaled)
-        if depth <= 7i32 {
-            let rfp_margin = depth * (if improving { 65i32 } else { 85i32 }) + vol_margin_adj
-            if static_eval - rfp_margin >= beta {
-                return static_eval
+    // ---- Whole-node pruning ----
+    if !is_pv && !in_chk && !has_excl {
+        if depth <= 9i32 && est < SCORE_MATE_IN_MAX && beta > -SCORE_MATE_IN_MAX {
+            let margin = w.prm[P_RFP_MUL] * depth
+                - (if improving { w.prm[P_RFP_IMP] } else { 0i32 })
+                - (if opp_worse { w.prm[P_RFP_WORSE] } else { 0i32 })
+            if est - margin >= beta {
+                return beta + ((est - beta) * w.prm[P_RFP_BLEND]) / 1024i32
             }
         }
 
-        // 2. Razoring
-        if depth <= 3i32 && static_eval + 240i32 * depth + vol_margin_adj <= alpha {
-            let q = qsearch(mut w, mut b, alpha, beta, ply, false, att, z, tt, net, stop_flag)
-            if q <= alpha {
-                return q
-            }
+        if depth <= 4i32 && est + w.prm[P_RAZ_BASE] + w.prm[P_RAZ_MUL] * depth * depth <= alpha {
+            let q = qsearch(mut w, mut b, alpha, alpha + 1i32, ply, false, att, z, tt, net, stop_flag)
+            if w.stopped { return 0i32 }
+            if q <= alpha { return q }
         }
 
-        // 3. Null Move Pruning (Volatility-guarded + high-depth verification)
-        if depth >= 3i32 && ply >= w.nmp_min_ply && static_eval >= beta && b.has_non_pawn_material(b.side) {
-            if ply == 0u64 || w.move_stack[ply - 1u64] != MOVE_NONE {
-                let r = 3i32 + depth / 3i32 + std.num.min<i32>((static_eval - beta) / 200i32, 3i32)
-                let r_adj = if w.flags.use_volatility && vol > 130i32 && r > 3i32 { r - 1i32 } else { r }
-                w.move_stack[ply] = MOVE_NONE
-                w.piece_stack[ply] = NO_PIECE
-                if net.loaded {
-                    acc_record_null(mut w.acc, ply, b)
+        if depth >= 2i32 && est >= beta && ev + w.prm[P_NMP_DM] * depth - w.prm[P_NMP_OFF] >= beta
+            && ply >= w.nmp_min_ply && w.ss_move[sp - 1u64] != MOVE_NONE && beta > -SCORE_MATE_IN_MAX
+            && b.has_non_pawn_material(b.side) {
+            let r = (w.prm[P_NMP_BASE] + w.prm[P_NMP_DEP] * depth) / 1024i32
+                + std.num.min<i32>((est - beta) / w.prm[P_NMP_DIV], 4i32)
+            w.ss_move[sp] = MOVE_NONE
+            w.ss_cont[sp] = NO_CONT
+            w.ss_hidx[sp] = NO_HIDX
+            if net.loaded {
+                acc_record_null(mut w.acc, ply, b)
+            }
+            let old_ep = b.do_null_move(z)
+            tt.warm(b.hash)
+            let null_score = -alphabeta(mut w, mut b, depth - r, -beta, -beta + 1i32, ply + 1u64, !cutnode, false, att, z, tt, net, stop_flag)
+            b.undo_null_move(old_ep, z)
+            if w.stopped { return 0i32 }
+            if null_score >= beta {
+                let ret_score = if null_score >= SCORE_MATE_IN_MAX { beta } else { null_score }
+                if depth < 14i32 || w.nmp_min_ply > 0u64 {
+                    return ret_score
                 }
-                let old_ep = b.do_null_move(z)
-                let null_score = -alphabeta(mut w, mut b, depth - 1i32 - r_adj, -beta, -beta + 1i32, ply + 1u64, !cutnode, false, att, z, tt, net, stop_flag)
-                b.undo_null_move(old_ep, z)
+                w.nmp_min_ply = ply + ((3i32 * (depth - r)) / 4i32).to_u64()
+                let v_score = alphabeta(mut w, mut b, depth - r, beta - 1i32, beta, ply, false, false, att, z, tt, net, stop_flag)
+                w.nmp_min_ply = 0u64
                 if w.stopped { return 0i32 }
-                if null_score >= beta {
-                    let ret_score = if null_score >= SCORE_MATE_IN_MAX { beta } else { null_score }
-                    if depth < 12i32 || w.nmp_min_ply > 0u64 {
-                        return ret_score
-                    }
-                    // Verification search at high depth to prevent zugzwang blunders
-                    w.nmp_min_ply = ply + ((3i32 * (depth - r_adj)) / 4i32).to_u64()
-                    let v_score = alphabeta(mut w, mut b, depth - r_adj, beta - 1i32, beta, ply, false, false, att, z, tt, net, stop_flag)
-                    w.nmp_min_ply = 0u64
-                    if w.stopped { return 0i32 }
-                    if v_score >= beta {
-                        return ret_score
-                    }
-                }
-            }
-        }
-        // 4. ProbCut: if a shallow search of winning captures beats beta + margin, prune!
-        if depth >= 5i32 && beta > -SCORE_MATE_IN_MAX && beta < SCORE_MATE_IN_MAX {
-            let pc_beta = beta + 200i32 - (if improving { 35i32 } else { 0i32 })
-            let pc_depth = depth - 4i32
-            if !(ttp.hit && ttp.depth >= pc_depth && ttp.bound != TT_LOWER && ttp.score < pc_beta) {
-                gen_legal_moves(b, att, true, mut w.move_lists[ply])
-                let pc_n = w.move_lists[ply].len
-                for pi in 0..pc_n {
-                    let pm = w.move_lists[ply].moves[pi]
-                    let to = move_to(pm)
-                    let vpt = if move_flag(pm) == MF_EP { PT_PAWN } else if b.mailbox[to] != NO_PIECE { piece_type(b.mailbox[to]) } else { PT_PAWN }
-                    w.move_lists[ply].scores[pi] = see_val(vpt) * 16i32 - see_val(piece_type(b.mailbox[move_from(pm)]))
-                }
-                for pi in 0..pc_n {
-                    let pm = pick_next_move(mut w.move_lists[ply], pi)
-                    if !see_ge(b, pm, pc_beta - static_eval, att) { continue }
-                    if net.loaded { acc_record_move(mut w.acc, ply, b, pm, net.ft_buckets) }
-                    let p_undo = b.do_move(pm, z)
-                    let p_chk = b.in_check(att)
-                    let q_sc = -qsearch(mut w, mut b, -pc_beta, -pc_beta + 1i32, ply + 1u64, p_chk, att, z, tt, net, stop_flag)
-                    let pc_sc = if q_sc >= pc_beta {
-                        -alphabeta(mut w, mut b, pc_depth, -pc_beta, -pc_beta + 1i32, ply + 1u64, !cutnode, p_chk, att, z, tt, net, stop_flag)
-                    } else {
-                        q_sc
-                    }
-                    b.undo_move(pm, p_undo)
-                    if w.stopped { return 0i32 }
-                    if pc_sc >= pc_beta {
-                        tt.store(b.hash, pm, pc_sc, raw_eval, pc_depth + 1i32, TT_LOWER, tt_pv, ply.to_i32())
-                        return pc_sc
-                    }
+                if v_score >= beta {
+                    return ret_score
                 }
             }
         }
     }
 
-    if excl == MOVE_NONE && ttp.best_move == MOVE_NONE && (depth >= 4i32 || (cutnode && depth >= 3i32)) {
+    // Without a hash move this node is badly ordered: spend less on it now and come back with a better guess.
+    if !has_excl && ttp.best_move == MOVE_NONE && depth >= 4i32 && (is_pv || cutnode) {
         depth -= 1i32
     }
 
-    let tt_cap = ttp.best_move != MOVE_NONE && (move_is_capture(ttp.best_move) || move_is_promo(ttp.best_move))
-
-    // Staged TT-first move generation: if ttp.best_move is legal, search it BEFORE calling
-    // gen_legal_moves, nnue_compute_policy, and score_moves (~75-85% TT cutoff skip!).
-    let has_tt_first = ttp.best_move != MOVE_NONE && ttp.best_move != excl && is_legal_tt_move(b, ttp.best_move, att)
-    let generated_all = false
-    let n_moves: u64 = 0u64
-    let opp_p_att: u64 = 0u64
-    if has_tt_first {
-        w.move_lists[ply].moves[0] = ttp.best_move
-        w.move_lists[ply].scores[0] = 20000000i32
-        w.move_lists[ply].len = 1u64
-        n_moves = 1u64
-    } else {
-        gen_legal_moves(b, att, false, mut w.move_lists[ply])
-        n_moves = w.move_lists[ply].len
-        if n_moves == 0u64 {
-            if in_chk {
-                return -SCORE_MATE + ply.to_i32()
+    if !is_pv && !in_chk && !has_excl && depth >= 5i32 && beta > -SCORE_MATE_IN_MAX && beta < SCORE_MATE_IN_MAX {
+        let pc_beta = beta + w.prm[P_PC_MARGIN] - (if improving { w.prm[P_PC_IMP] } else { 0i32 })
+        let pc_depth = depth - 4i32
+        if !(ttp.hit && ttp.bound != TT_NONE && ttp.depth >= pc_depth && ttp.score < pc_beta) {
+            gen_moves(b, att, GEN_NOISY, mut w.move_lists[ply])
+            score_noisy(mut w, b, ply)
+            let pc_n = w.move_lists[ply].len
+            for pi in 0..pc_n {
+                let pm = pick_best(mut w.move_lists[ply], pi)
+                if !see_ge(b, pm, pc_beta - ev, att) { continue }
+                if net.loaded { acc_record_move(mut w.acc, ply, b, pm, net.ft_buckets) }
+                set_move(mut w, sp, pm, b.mailbox[move_from(pm)].to_u64() * 64u64 + move_to(pm), NO_HIDX)
+                let p_undo = b.do_move(pm, z)
+                tt.warm(b.hash)
+                let p_chk = b.in_check(att)
+                let pc_sc = -qsearch(mut w, mut b, -pc_beta, -pc_beta + 1i32, ply + 1u64, p_chk, att, z, tt, net, stop_flag)
+                if pc_sc >= pc_beta {
+                    pc_sc = -alphabeta(mut w, mut b, pc_depth, -pc_beta, -pc_beta + 1i32, ply + 1u64, !cutnode, p_chk, att, z, tt, net, stop_flag)
+                }
+                b.undo_move(pm, p_undo)
+                if w.stopped { return 0i32 }
+                if pc_sc >= pc_beta {
+                    tt.store(b.hash, pm, pc_sc, raw_eval, pc_depth + 1i32, TT_LOWER, tt_pv, ply.to_i32())
+                    return pc_sc
+                }
             }
-            return 0i32
         }
-        let opp_side = b.side ^ 1u8
-        let opp_p = b.pieces[opp_side.to_u64() * 6u64 + PT_PAWN.to_u64()]
-        opp_p_att = if opp_side == WHITE {
-            ((opp_p & 0xfefefefefefefefeu64) << 7u64) | ((opp_p & 0x7f7f7f7f7f7f7f7fu64) << 9u64)
-        } else {
-            ((opp_p & 0xfefefefefefefefeu64) >> 9u64) | ((opp_p & 0x7f7f7f7f7f7f7f7fu64) >> 7u64)
-        }
-        if net.loaded && w.flags.use_policy_head && w.latent_valid[ply] && depth >= 4i32 && !in_chk {
-            let z_off = ply * NN_MAX_LATENT
-            let p_off = ply * 64u64
-            let p256 = ply * 256u64
-            nnue_compute_policy(
-                net,
-                w.latent_stack.view_of()[z_off..(z_off + NN_MAX_LATENT)],
-                mut w.policy_from.slice_mut(p_off, p_off + 64u64),
-                mut w.policy_to.slice_mut(p_off, p_off + 64u64),
-                mut w.policy_u.slice_mut(p256, p256 + 256u64),
-                mut w.policy_v.slice_mut(p256, p256 + 256u64),
-            )
-            w.policy_r4[ply] = net.has_pol_r4
-            w.policy_valid[ply] = true
-        }
-        score_moves_range(mut w, b, opp_p_att, ttp.best_move, ply, att, 0u64)
-        generated_all = true
     }
+
+    // ---- Move loop ----
+    let tt_move = if tt_move_is_legal(mut w, b, ttp.best_move, ply, att) { ttp.best_move } else { MOVE_NONE }
+    let tt_noisy = tt_move != MOVE_NONE && (move_is_capture(tt_move) || move_is_promo(tt_move))
+    let thr = threats_by(b, b.side ^ 1u8, att)
+    let ph = (b.pawn_hash & PAWN_HIST_MASK) * 768u64
+    let us = b.side
+    let has_pieces = b.has_non_pawn_material(us)
+    let pk = Picker { stage: ST_TT, tt_move, i: 0u64, n: 0u64, bad: 0u64, bi: 0u64, skip_quiets: false }
 
     let best_score: i32 = -SCORE_INF
     let best_move: u32 = MOVE_NONE
-    let orig_alpha = alpha_in
     let moves_played: i32 = 0i32
-    let quiets_tried: [u32; 64] = [MOVE_NONE; 64]
-    let quiets_pcs: [u8; 64] = [NO_PIECE; 64]
-    let quiets_cnt: u64 = 0u64
-    let caps_tried: [u32; 32] = [MOVE_NONE; 32]
-    let caps_pcs: [u8; 32] = [NO_PIECE; 32]
-    let caps_vpts: [u8; 32] = [PT_PAWN; 32]
-    let caps_cnt: u64 = 0u64
+    let q_hidx: [u64; 48] = [0u64; 48]
+    let q_pcto: [u64; 48] = [0u64; 48]
+    let q_cnt: u64 = 0u64
+    let c_idx: [u64; 24] = [0u64; 24]
+    let c_cnt: u64 = 0u64
 
-    let i: u64 = 0u64
     while true {
-        if i >= n_moves {
-            if !generated_all {
-                gen_legal_moves(b, att, false, mut w.move_lists[ply])
-                n_moves = w.move_lists[ply].len
-                // Move ttp.best_move to index 0 so we skip it cleanly without re-searching
-                for ti in 0..n_moves {
-                    if w.move_lists[ply].moves[ti] == ttp.best_move {
-                        if ti != 0u64 {
-                            let tmp = w.move_lists[ply].moves[0]
-                            w.move_lists[ply].moves[0] = ttp.best_move
-                            w.move_lists[ply].moves[ti] = tmp
-                        }
-                        break
-                    }
-                }
-                let opp_side = b.side ^ 1u8
-                let opp_p = b.pieces[opp_side.to_u64() * 6u64 + PT_PAWN.to_u64()]
-                opp_p_att = if opp_side == WHITE {
-                    ((opp_p & 0xfefefefefefefefeu64) << 7u64) | ((opp_p & 0x7f7f7f7f7f7f7f7fu64) << 9u64)
-                } else {
-                    ((opp_p & 0xfefefefefefefefeu64) >> 9u64) | ((opp_p & 0x7f7f7f7f7f7f7f7fu64) >> 7u64)
-                }
-                if net.loaded && w.flags.use_policy_head && w.latent_valid[ply] && depth >= 4i32 && !in_chk {
-                    let z_off = ply * NN_MAX_LATENT
-                    let p_off = ply * 64u64
-                    let p256 = ply * 256u64
-                    nnue_compute_policy(
-                        net,
-                        w.latent_stack.view_of()[z_off..(z_off + NN_MAX_LATENT)],
-                        mut w.policy_from.slice_mut(p_off, p_off + 64u64),
-                        mut w.policy_to.slice_mut(p_off, p_off + 64u64),
-                        mut w.policy_u.slice_mut(p256, p256 + 256u64),
-                        mut w.policy_v.slice_mut(p256, p256 + 256u64),
-                    )
-                    w.policy_r4[ply] = net.has_pol_r4
-                    w.policy_valid[ply] = true
-                }
-                score_moves_range(mut w, b, opp_p_att, MOVE_NONE, ply, att, 1u64)
-                generated_all = true
-                if i >= n_moves { break }
-            } else {
-                break
-            }
-        }
-        let m = if i == 0u64 && has_tt_first {
-            w.move_lists[ply].moves[0]
-        } else {
-            pick_next_move(mut w.move_lists[ply], i)
-        }
-        i += 1u64
-        if m == excl {
-            continue
-        }
+        let m = next_move(mut w, mut pk, b, thr, ph, ply, att)
+        if m == MOVE_NONE { break }
+        if m == excl { continue }
 
         let is_cap = move_is_capture(m)
-        let is_promo = move_is_promo(m)
-        let is_quiet = !is_cap && !is_promo
+        let is_quiet = !is_cap && !move_is_promo(m)
         let pc = b.mailbox[move_from(m)]
-        let victim_pt = if move_flag(m) == MF_EP { PT_PAWN } else if b.mailbox[move_to(m)] != NO_PIECE { piece_type(b.mailbox[move_to(m)]) } else { PT_PAWN }
+        let pcto = pc.to_u64() * 64u64 + move_to(m)
+        let victim = victim_type(b, m)
+        let hidx = if is_quiet { hist_index(us, thr.all, m) } else { cap_index(pc, m, victim) }
+        let hist = if is_quiet { quiet_stat(w, hidx, pcto, ph, sp) } else { w.cap_history[hidx].to_i32() * 2i32 }
+        moves_played += 1i32
 
-        // Move-loop pruning (ONLY on non-PV, non-root, non-losing-mate!)
-        if !is_pv && !is_root && best_score > -SCORE_MATE_IN_MAX {
+        // Base reduction in 1024ths of a ply.
+        let d_i = std.num.min<i32>(depth, 63i32).to_u64()
+        let m_i = std.num.min<i32>(moves_played, 63i32).to_u64()
+        let lnln = w.ln_tab[d_i] * w.ln_tab[m_i]
+        let r = if is_quiet { w.prm[P_LMR_QA] + (w.prm[P_LMR_QB] * lnln) / 1024i32 } else { w.prm[P_LMR_CA] + (w.prm[P_LMR_CB] * lnln) / 1024i32 }
+
+        // ---- Move pruning ----
+        if !is_root && has_pieces && best_score > -SCORE_MATE_IN_MAX && (!is_pv || w.prm[P_X_PVPRUNE] == 1i32) {
+            let lmr_d = std.num.max<i32>(depth - 1i32 - (r - (hist * w.prm[P_LMR_HIST]) / 8192i32) / 1024i32, 0i32)
             if is_quiet {
-                let lmp_base = if improving { 3i32 + depth * depth } else { (3i32 + depth * depth) / 2i32 + 1i32 }
-                let lmp_lim = if w.flags.use_volatility && vol > 120i32 { lmp_base + 3i32 } else { lmp_base }
-                if !in_chk && depth <= 6i32 && moves_played >= lmp_lim {
-                    continue
+                let lim = w.prm[P_LMP_BASE] + w.prm[P_LMP_MUL] * depth * depth
+                if moves_played * 1024i32 > (if improving { lim } else { (lim * w.prm[P_LMP_NIMP]) / 1024i32 }) {
+                    if !in_chk || w.prm[P_X_EVLMP] == 1i32 { pk.skip_quiets = true }
                 }
-                if !in_chk && depth <= 5i32 && static_eval + 115i32 * depth + 85i32 + vol_margin_adj <= alpha {
-                    continue
-                }
-                // Pure history pruning for terrible quiet moves at shallow depth
-                if !in_chk && depth <= 4i32 && moves_played >= 3i32 {
-                    let qh = get_quiet_history(w, b.side, pc, m, ply)
-                    if qh < -2500i32 * depth {
+                if !in_chk && lmr_d <= 8i32 {
+                    let fut = ev + w.prm[P_FUT_BASE] + w.prm[P_FUT_MUL] * lmr_d + (hist * w.prm[P_FUT_HIST]) / 16384i32
+                    if fut <= alpha {
+                        if fut > best_score && w.prm[P_X_FUTSOFT] == 1i32 { best_score = fut }
+                        pk.skip_quiets = true
                         continue
                     }
                 }
-            }
-            if depth <= 6i32 {
-                let see_thresh = if is_quiet { -60i32 * depth } else { -25i32 * depth * depth }
-                if !see_ge(b, m, see_thresh, att) {
+                if lmr_d <= 5i32 && hist < -w.prm[P_HP_MUL] * (lmr_d + 1i32) {
                     continue
                 }
+                if lmr_d <= 8i32 && !see_ge(b, m, -w.prm[P_SEE_Q] * lmr_d * lmr_d, att) {
+                    continue
+                }
+            } else if depth <= 8i32 && pk.stage == ST_LOSING && !see_ge(b, m, -w.prm[P_SEE_C] * depth - hist / 64i32, att) {
+                continue
             }
         }
 
-        // Singular Extensions + 7th-rank pawn push extension
-        let extension: i32 = 0i32
-        if !is_root && depth >= 8i32 && m == ttp.best_move && excl == MOVE_NONE
-            && ttp.hit && ttp.depth >= depth - 3i32 && ttp.bound != TT_UPPER
-            && ttp.score > -SCORE_MATE_IN_MAX && ttp.score < SCORE_MATE_IN_MAX {
-            let s_beta = std.num.max<i32>(ttp.score - depth * 2i32, -SCORE_MATE_IN_MAX)
+        // ---- Extensions: is the hash move the only good one? ----
+        let ext: i32 = 0i32
+        if !is_root && m == tt_move && !has_excl && depth >= 7i32 && ttp.depth >= depth - 3i32
+            && (ttp.bound & TT_LOWER) != 0u8 && ttp.score > -SCORE_MATE_IN_MAX && ttp.score < SCORE_MATE_IN_MAX
+            && ply.to_i32() < w.root_depth * 2i32 {
+            let s_beta = ttp.score - (depth * w.prm[P_SE_MUL]) / 64i32
             let s_depth = (depth - 1i32) / 2i32
             w.excluded[ply] = m
             let s_score = alphabeta(mut w, mut b, s_depth, s_beta - 1i32, s_beta, ply, cutnode, in_chk, att, z, tt, net, stop_flag)
             w.excluded[ply] = MOVE_NONE
             if w.stopped { return 0i32 }
             if s_score < s_beta {
-                if !is_pv && s_score < s_beta - 25i32 {
-                    extension = 2i32
-                } else {
-                    extension = 1i32
+                ext = 1i32
+                if !is_pv && s_score < s_beta - w.prm[P_SE_DBL] {
+                    ext = 2i32
+                    if is_quiet && s_score < s_beta - w.prm[P_SE_TPL] { ext = 3i32 }
                 }
-            } else if s_beta >= beta {
-                return s_beta
+            } else if s_score >= beta && s_score < SCORE_MATE_IN_MAX {
+                return s_score
             } else if ttp.score >= beta {
-                extension = -1i32
+                ext = -2i32
             } else if cutnode {
-                extension = -1i32
+                ext = -1i32
             }
-        } else if !is_root && piece_type(pc) == PT_PAWN && (move_to(m) >= 48u64 || move_to(m) <= 15u64) && ply < MAX_PLY - 8u64 {
-            extension = 1i32
         }
 
-        let is_good_cap = !is_quiet && (is_promo || (if i > 1u64 || !has_tt_first { w.move_lists[ply].scores[i - 1u64] >= 10000000i32 } else { see_ge(b, m, 0i32, att) }))
-        let mover_side = b.side
-        let mover_ksq = b.king_sq[mover_side.to_u64()]
         let nodes_before = w.nodes
-        w.move_stack[ply] = m
-        w.piece_stack[ply] = pc
-
         if net.loaded {
             acc_record_move(mut w.acc, ply, b, m, net.ft_buckets)
         }
+        set_move(mut w, sp, m, pcto, if is_quiet { hidx } else { NO_HIDX })
         let undo = b.do_move(m, z)
+        tt.warm(b.hash)
         let gives_chk = b.in_check(att)
-        let new_depth = depth - 1i32 + extension
+        let new_depth = depth - 1i32 + ext
         let score: i32 = 0i32
 
-        if moves_played == 0i32 {
+        // ---- Late move reductions ----
+        if depth >= 2i32 && moves_played > (if is_root { 2i32 } else { 1i32 }) && (is_quiet || pk.stage == ST_LOSING || (!tt_pv && w.prm[P_X_CAPLMR] == 1i32)) {
+            if is_pv { r -= w.prm[P_LMR_PV] }
+            if tt_pv { r -= w.prm[P_LMR_TTPV] }
+            if cutnode { r += w.prm[P_LMR_CUT] }
+            if !improving { r += w.prm[P_LMR_NIMP] }
+            if gives_chk { r -= w.prm[P_LMR_CHK] }
+            if tt_noisy && is_quiet { r += w.prm[P_LMR_TTCAP] }
+            r -= (hist * w.prm[P_LMR_HIST]) / 8192i32
+            r -= (std.num.min<i32>(if corr < 0i32 { -corr } else { corr }, 100i32) * w.prm[P_LMR_CORR]) / 32i32
+            let red_d = std.num.clamp<i32>(new_depth - r / 1024i32, 1i32, std.num.max<i32>(new_depth, 1i32))
+            score = -alphabeta(mut w, mut b, red_d, -alpha - 1i32, -alpha, ply + 1u64, true, gives_chk, att, z, tt, net, stop_flag)
+            if score > alpha && red_d < new_depth {
+                if score > best_score + w.prm[P_DD_A] + w.prm[P_DD_B] * new_depth { new_depth += 1i32 }
+                else if score < best_score + w.prm[P_DS_A] { new_depth -= 1i32 }
+                if new_depth > red_d {
+                    score = -alphabeta(mut w, mut b, new_depth, -alpha - 1i32, -alpha, ply + 1u64, !cutnode, gives_chk, att, z, tt, net, stop_flag)
+                }
+                if is_quiet && !w.stopped {
+                    // The reduced search was surprised: remember how the full-depth one turned out.
+                    update_cont(mut w, pcto, sp, if score > alpha { stat_bonus(w, new_depth) } else { -stat_malus(w, new_depth) })
+                }
+            }
+        } else if !is_pv || moves_played > 1i32 {
+            score = -alphabeta(mut w, mut b, new_depth, -alpha - 1i32, -alpha, ply + 1u64, !cutnode, gives_chk, att, z, tt, net, stop_flag)
+        }
+        if is_pv && (moves_played == 1i32 || score > alpha) {
             score = -alphabeta(mut w, mut b, new_depth, -beta, -alpha, ply + 1u64, false, gives_chk, att, z, tt, net, stop_flag)
-        } else {
-            let red: i32 = 0i32
-            if depth >= 3i32 && moves_played >= (if is_pv { 2i32 } else { 1i32 }) && !is_good_cap {
-                let d_idx = std.num.min<u64>(depth.to_u64(), 63u64)
-                let m_idx = std.num.min<u64>(moves_played.to_u64(), 63u64)
-                red = w.lmr_table[d_idx * 64u64 + m_idx]
-                if is_pv { red -= 1i32 }
-                if !tt_pv { red += 1i32 }
-                if cutnode { red += 1i32 }
-                if improving { red -= 1i32 }
-                if gives_chk { red -= 1i32 }
-                if is_quiet {
-                    if tt_cap { red += 1i32 }
-                    let h = get_quiet_history(w, mover_side, pc, m, ply)
-                    red -= h / 6000i32
-                    // Insight #4: Legal-quiet-centered Policy-Prior LMR modulation (boost top moves, prune bottom tail!)
-                    if w.flags.use_policy_head && w.policy_valid[ply] {
-                        let pl_rel = get_policy_logit(w, mover_side, mover_ksq, m, ply) - w.policy_mean[ply]
-                        if pl_rel > 40i32 { red -= 1i32 }
-                        else if !is_pv && pl_rel < -45i32 && h < 0i32 && !gives_chk { red += 1i32 }
-                    }
-                } else {
-                    // Bad capture: moderate reduction modulated by capture history
-                    let ch = w.cap_history[(pc.to_u64() * 64u64 + move_to(m)) * 6u64 + victim_pt.to_u64()]
-                    red = red / 2i32 - ch / 6000i32
-                }
-                // Insight #2: Volatility-modulated LMR (only reduce extra on truly dead-calm sigma < 25 cp!)
-                if w.flags.use_volatility {
-                    if vol < 25i32 { red += 1i32 }
-                    else if vol > 130i32 { red -= 1i32 }
-                }
-                red = std.num.clamp<i32>(red, 0i32, new_depth - 1i32)
-            }
-
-            score = -alphabeta(mut w, mut b, new_depth - red, -alpha - 1i32, -alpha, ply + 1u64, true, gives_chk, att, z, tt, net, stop_flag)
-            if score > alpha && red > 0i32 {
-                let do_deeper = score > best_score + 50i32 + 2i32 * new_depth
-                let do_shallower = score < best_score + new_depth
-                let adj_depth = new_depth + (if do_deeper { 1i32 } else { 0i32 }) - (if do_shallower { 1i32 } else { 0i32 })
-                score = -alphabeta(mut w, mut b, adj_depth, -alpha - 1i32, -alpha, ply + 1u64, !cutnode, gives_chk, att, z, tt, net, stop_flag)
-            }
-            if score > alpha && score < beta {
-                score = -alphabeta(mut w, mut b, new_depth, -beta, -alpha, ply + 1u64, false, gives_chk, att, z, tt, net, stop_flag)
-            }
         }
 
         b.undo_move(m, undo)
@@ -1128,79 +1057,117 @@ fn alphabeta(
             w.root_nodes[move_from(m) * 64u64 + move_to(m)] += w.nodes - nodes_before
         }
 
-        moves_played += 1i32
-
         if score > best_score {
             best_score = score
-            best_move = m
             if score > alpha {
-                alpha = score
-                w.pv_table[ply * MAX_PLY] = m
-                let child_len = w.pv_len[ply + 1u64]
-                for k in 0..child_len {
-                    w.pv_table[ply * MAX_PLY + 1u64 + k] = w.pv_table[(ply + 1u64) * MAX_PLY + k]
+                best_move = m
+                if is_pv {
+                    let row = ply * MAX_PLY
+                    let child = (ply + 1u64) * MAX_PLY
+                    let child_len = std.num.min<u64>(w.pv_len[ply + 1u64], MAX_PLY - 2u64)
+                    w.pv_table[row] = m
+                    for k in 0..child_len {
+                        w.pv_table[row + 1u64 + k] = w.pv_table[child + k]
+                    }
+                    w.pv_len[ply] = child_len + 1u64
                 }
-                w.pv_len[ply] = child_len + 1u64
-
-                if alpha >= beta {
-                    let bonus = std.num.min<i32>(300i32 * depth - 250i32, 2400i32)
+                if score >= beta {
+                    let bonus = stat_bonus(w, depth)
+                    let malus = stat_malus(w, depth)
                     if is_quiet {
                         if w.killers[ply * 2u64] != m {
                             w.killers[ply * 2u64 + 1u64] = w.killers[ply * 2u64]
                             w.killers[ply * 2u64] = m
                         }
-                        if ply >= 1u64 && w.move_stack[ply - 1u64] != MOVE_NONE {
-                            let pm = w.move_stack[ply - 1u64]
-                            w.countermoves[move_from(pm) * 64u64 + move_to(pm)] = m
-                        }
-                        update_quiet_history(mut w, b.side, pc, m, ply, bonus)
-                        for q in 0..quiets_cnt {
-                            update_quiet_history(mut w, b.side, quiets_pcs[q], quiets_tried[q], ply, -bonus)
+                        let pm = w.ss_move[sp - 1u64]
+                        if pm != MOVE_NONE { w.countermoves[(pm & 4095u32).to_u64()] = m }
+                        update_quiet(mut w, hidx, pcto, ph, sp, bonus)
+                        for q in 0..q_cnt {
+                            update_quiet(mut w, q_hidx[q], q_pcto[q], ph, sp, -malus)
                         }
                     } else {
-                        let cidx = (pc.to_u64() * 64u64 + move_to(m)) * 6u64 + victim_pt.to_u64()
-                        w.cap_history[cidx] = hist_gravity(w.cap_history[cidx], bonus, 16384i32)
+                        w.cap_history[hidx] = grav(w.cap_history[hidx], bonus)
                     }
-                    for c in 0..caps_cnt {
-                        let cidx = (caps_pcs[c].to_u64() * 64u64 + move_to(caps_tried[c])) * 6u64 + caps_vpts[c].to_u64()
-                        w.cap_history[cidx] = hist_gravity(w.cap_history[cidx], -bonus, 16384i32)
+                    for c in 0..c_cnt {
+                        w.cap_history[c_idx[c]] = grav(w.cap_history[c_idx[c]], -malus)
                     }
                     break
                 }
+                alpha = score
             }
         }
 
-        if is_quiet && quiets_cnt < 64u64 {
-            quiets_tried[quiets_cnt] = m
-            quiets_pcs[quiets_cnt] = pc
-            quiets_cnt += 1u64
-        } else if !is_quiet && caps_cnt < 32u64 {
-            caps_tried[caps_cnt] = m
-            caps_pcs[caps_cnt] = pc
-            caps_vpts[caps_cnt] = victim_pt
-            caps_cnt += 1u64
+        if is_quiet {
+            if q_cnt < 48u64 {
+                q_hidx[q_cnt] = hidx
+                q_pcto[q_cnt] = pcto
+                q_cnt += 1u64
+            }
+        } else if c_cnt < 24u64 {
+            c_idx[c_cnt] = hidx
+            c_cnt += 1u64
         }
     }
 
-    if excl == MOVE_NONE {
-        let bound = if best_score >= beta { TT_LOWER } else if best_score > orig_alpha { TT_EXACT } else { TT_UPPER }
+    if moves_played == 0i32 {
+        return if has_excl { alpha } else if in_chk { -SCORE_MATE + ply.to_i32() } else { 0i32 }
+    }
+
+    // Nothing worked against the opponent's last quiet move, so that move deserves credit.
+    if best_move == MOVE_NONE && w.ss_hidx[sp - 1u64] != NO_HIDX {
+        let bonus = std.num.min<i32>((w.prm[P_PRIOR_BONUS] * depth) / 8i32, 1600i32)
+        let ph1 = w.ss_hidx[sp - 1u64]
+        w.history[ph1] = grav(w.history[ph1], bonus)
+        let pi = w.ss_cont[sp - 2u64] + w.ss_cont[sp - 1u64] / 768u64
+        w.cont_history[pi] = grav(w.cont_history[pi], bonus)
+    }
+
+    if !has_excl {
+        let bound = if best_score >= beta { TT_LOWER } else if is_pv && best_move != MOVE_NONE { TT_EXACT } else { TT_UPPER }
         tt.store(b.hash, best_move, best_score, raw_eval, depth, bound, tt_pv, ply.to_i32())
 
-        if !in_chk && (best_move == MOVE_NONE || !move_is_capture(best_move)) {
-            if (bound == TT_EXACT)
-                || (bound == TT_LOWER && best_score > static_eval)
-                || (bound == TT_UPPER && best_score < static_eval) {
-                if raw_eval != SCORE_NONE && best_score > -SCORE_MATE_IN_MAX && best_score < SCORE_MATE_IN_MAX {
-                    let diff = best_score - raw_eval
-                    update_correction(mut w, b, ply, diff, depth)
-                    // Insight #3: Perspective-Split Online Search-Tree Residual Adaptation!
-                    update_online_adapt(mut w, b.side, net.l2_dim, ply, diff, depth)
-                }
-            }
+        if !in_chk && (best_move == MOVE_NONE || !move_is_capture(best_move))
+            && best_score > -SCORE_MATE_IN_MAX && best_score < SCORE_MATE_IN_MAX
+            && !(bound == TT_LOWER && best_score <= ev) && !(bound == TT_UPPER && best_score >= ev) {
+            if w.prm[P_X_CORR] == 1i32 { update_correction(mut w, b, sp, best_score - ev, depth) }
         }
     }
-
     best_score
+}
+
+fn print_info(w: SearchWorker, tt: TranspositionTable, depth: i32, score: i32) needs { std.sys.Stdio } {
+    let elapsed_ns = std.perf.now_ns() - w.start_ns
+    let nps = if elapsed_ns > 0u64 { (w.nodes * 1000000000u64) / elapsed_ns } else { w.nodes }
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("info depth ")
+    out.push_i64(depth.to_i64())
+    out.push_str(" seldepth ")
+    out.push_i64(w.seldepth.to_i64())
+    if score >= SCORE_MATE_IN_MAX {
+        out.push_str(" score mate ")
+        out.push_i64(((SCORE_MATE - score + 1i32) / 2i32).to_i64())
+    } else if score <= -SCORE_MATE_IN_MAX {
+        out.push_str(" score mate ")
+        out.push_i64((-(SCORE_MATE + score + 1i32) / 2i32).to_i64())
+    } else {
+        out.push_str(" score cp ")
+        out.push_i64(score.to_i64())
+    }
+    out.push_str(" nodes ")
+    out.push_u64(w.nodes)
+    out.push_str(" nps ")
+    out.push_u64(nps)
+    out.push_str(" time ")
+    out.push_u64(elapsed_ns / 1000000u64)
+    out.push_str(" hashfull ")
+    out.push_u64(tt.hashfull())
+    out.push_str(" pv")
+    for k in 0..w.pv_len[0] {
+        out.push_byte(32u8)
+        out.push_str(move_to_uci(w.pv_table[k]))
+    }
+    out.push_byte(10u8)
+    let _ = std.sys.Stdio.write_out(out.view_of()) catch { _ => () }
 }
 
 pub fn search_position(
@@ -1214,17 +1181,19 @@ pub fn search_position(
     stop_flag: std.sync.Atomic<bool>,
 ) -> SearchResult needs { std.sys.Stdio } {
     w.nodes = 0u64
+    if w.leaf_gap > 0u64 { w.leaf_next = 1u64 + splitmix64(mut w.leaf_rng) % (w.leaf_gap * 2u64) }
     w.seldepth = 0i32
     w.stopped = false
     w.nmp_min_ply = 0u64
     w.limits = limits
     w.start_ns = std.perf.now_ns()
     for i in 0..4096u64 { w.root_nodes[i] = 0u64 }
-    for i in 0..MAX_PLY {
-        w.excluded[i] = MOVE_NONE
-        w.eval_stack[i] = SCORE_NONE
-        w.move_stack[i] = MOVE_NONE
-        w.piece_stack[i] = NO_PIECE
+    for i in 0..130u64 { w.excluded[i] = MOVE_NONE }
+    for i in 0..SS_LEN {
+        w.ss_eval[i] = SCORE_NONE
+        w.ss_move[i] = MOVE_NONE
+        w.ss_cont[i] = NO_CONT
+        w.ss_hidx[i] = NO_HIDX
     }
 
     if net.loaded {
@@ -1232,161 +1201,107 @@ pub fn search_position(
     }
 
     let root_ev = eval_pos(mut w, b, 0u64, att, net, true)
-    let best_move: u32 = MOVE_NONE
-    let best_score: i32 = 0i32
-    let prev_iter_score: i32 = 0i32
-    let completed_depth: i32 = 0i32
-    let prev_best_move: u32 = MOVE_NONE
-    let stable_iters: u64 = 0u64
-
     let root_ml = MoveList.new()
     gen_legal_moves(b, att, false, mut root_ml)
+    let root_in_chk = b.in_check(att)
     if root_ml.len == 0u64 {
         return SearchResult {
             best_move: MOVE_NONE,
-            score: if b.in_check(att) { -SCORE_MATE } else { 0i32 },
+            score: if root_in_chk { -SCORE_MATE } else { 0i32 },
             depth: 0i32,
             nodes: 0u64,
             static_eval: root_ev.score,
             volatility: root_ev.volatility,
         }
     }
-    best_move = root_ml.moves[0]
-
-    let root_in_chk = b.in_check(att)
-    if root_ml.len == 1u64 && limits.soft_ms > 0u64 && !limits.infinite {
-        let _ = alphabeta(mut w, mut b, 1i32, -SCORE_INF, SCORE_INF, 0u64, false, root_in_chk, att, z, tt, net, stop_flag)
-        return SearchResult {
-            best_move: root_ml.moves[0],
-            score: root_ev.score,
-            depth: 1i32,
-            nodes: w.nodes,
-            static_eval: root_ev.score,
-            volatility: root_ev.volatility,
-        }
+    let best_move: u32 = root_ml.moves[0]
+    let best_score: i32 = 0i32
+    let prev_score: i32 = 0i32
+    let completed_depth: i32 = 0i32
+    let stable: u64 = 0u64
+    let max_d = std.num.min<i32>(limits.max_depth, 100i32)
+    let timed = limits.soft_ms > 0u64 && !limits.infinite
+    if root_ml.len == 1u64 && timed {
+        max_d = std.num.min<i32>(max_d, 6i32)
     }
 
-    let max_d = std.num.min<i32>(limits.max_depth, 100i32)
-
     for depth in 1..(max_d + 1i32) {
-        if w.thread_id > 0u64 && depth > 1i32 && depth < max_d && ((depth.to_u64() + w.thread_id) % 2u64) == 0u64 {
+        // Helper threads skip some depths so that they do not all search the same tree in lockstep.
+        if w.thread_id > 0u64 && depth > 1i32 && depth < max_d && ((depth.to_u64() + w.thread_id) % 3u64) == 0u64 {
             continue
         }
         w.seldepth = 0i32
+        w.root_depth = depth
 
-        let delta: i32 = if w.flags.use_volatility {
-            std.num.clamp<i32>(12i32 + root_ev.volatility / 8i32, 12i32, 45i32)
-        } else {
-            20i32
-        }
+        let delta: i32 = w.prm[P_ASP_BASE] + (if best_score < 0i32 { -best_score } else { best_score }) / 64i32
         let alpha = -SCORE_INF
         let beta = SCORE_INF
-        if depth >= 5i32 && best_score > -SCORE_MATE_IN_MAX && best_score < SCORE_MATE_IN_MAX {
+        if depth >= 4i32 && best_score > -SCORE_MATE_IN_MAX && best_score < SCORE_MATE_IN_MAX {
             alpha = std.num.max<i32>(best_score - delta, -SCORE_INF)
             beta = std.num.min<i32>(best_score + delta, SCORE_INF)
         }
 
         let score: i32 = 0i32
-        let fail_high_cnt: i32 = 0i32
+        let fail_highs: i32 = 0i32
         while true {
-            let asp_depth = std.num.max<i32>(depth - fail_high_cnt, 1i32)
-            score = alphabeta(mut w, mut b, asp_depth, alpha, beta, 0u64, false, root_in_chk, att, z, tt, net, stop_flag)
+            score = alphabeta(mut w, mut b, std.num.max<i32>(depth - fail_highs, 1i32), alpha, beta, 0u64, false, root_in_chk, att, z, tt, net, stop_flag)
             if w.stopped { break }
             if score <= alpha {
                 beta = (alpha + beta) / 2i32
-                alpha = std.num.max<i32>(alpha - delta, -SCORE_INF)
-                delta = delta + delta / 2i32 + 5i32
-                fail_high_cnt = 0i32
+                alpha = std.num.max<i32>(score - delta, -SCORE_INF)
+                fail_highs = 0i32
             } else if score >= beta {
-                beta = std.num.min<i32>(beta + delta, SCORE_INF)
-                delta = delta + delta / 2i32 + 5i32
-                if fail_high_cnt < 3i32 { fail_high_cnt += 1i32 }
+                beta = std.num.min<i32>(score + delta, SCORE_INF)
+                // Trust the move that just beat the window even if we are interrupted before confirming it.
+                if w.pv_len[0] > 0u64 { best_move = w.pv_table[0] }
+                if fail_highs < 3i32 { fail_highs += 1i32 }
             } else {
                 break
             }
-            if delta > 1000i32 {
+            delta += delta / 2i32 + 3i32
+            if delta > 700i32 {
                 alpha = -SCORE_INF
                 beta = SCORE_INF
-                fail_high_cnt = 0i32
             }
         }
 
         if w.stopped {
+            // A root move that already beat alpha in the unfinished iteration was searched deeper than anything before it.
+            if completed_depth > 0i32 && w.pv_len[0] > 0u64 && w.pv_table[0] != MOVE_NONE {
+                best_move = w.pv_table[0]
+            }
             break
         }
 
-        let score_drop = prev_iter_score - score
-        prev_iter_score = score
-        best_score = score
-        completed_depth = depth
+        let last_move = best_move
         if w.pv_len[0] > 0u64 && w.pv_table[0] != MOVE_NONE {
             best_move = w.pv_table[0]
         }
-
-        if best_move == prev_best_move {
-            stable_iters += 1u64
-        } else {
-            prev_best_move = best_move
-            stable_iters = 0u64
-        }
+        stable = if best_move == last_move { stable + 1u64 } else { 0u64 }
+        let drop = if completed_depth > 0i32 { prev_score - score } else { 0i32 }
+        prev_score = score
+        best_score = score
+        completed_depth = depth
 
         if !limits.silent && w.thread_id == 0u64 {
-            let elapsed_ns = std.perf.now_ns() - w.start_ns
-            let elapsed_ms = elapsed_ns / 1000000u64
-            let nps = if elapsed_ns > 0u64 { (w.nodes * 1000000000u64) / elapsed_ns } else { w.nodes }
-            let out = std.bytes.Bytes.with_capacity(256u64)
-            out.push_str("info depth ")
-            out.push_i64(depth.to_i64())
-            out.push_str(" seldepth ")
-            out.push_i64(w.seldepth.to_i64())
-            if score >= SCORE_MATE_IN_MAX {
-                let m_in = (SCORE_MATE - score + 1i32) / 2i32
-                out.push_str(" score mate ")
-                out.push_i64(m_in.to_i64())
-            } else if score <= -SCORE_MATE_IN_MAX {
-                let m_in = -(SCORE_MATE + score + 1i32) / 2i32
-                out.push_str(" score mate ")
-                out.push_i64(m_in.to_i64())
-            } else {
-                out.push_str(" score cp ")
-                out.push_i64(score.to_i64())
-            }
-            out.push_str(" nodes ")
-            out.push_u64(w.nodes)
-            out.push_str(" nps ")
-            out.push_u64(nps)
-            out.push_str(" time ")
-            out.push_u64(elapsed_ms)
-            out.push_str(" hashfull ")
-            out.push_u64(tt.hashfull())
-            out.push_str(" pv")
-            let plen = w.pv_len[0]
-            for k in 0..plen {
-                out.push_byte(32u8)
-                out.push_str(move_to_uci(w.pv_table[k]))
-            }
-            out.push_byte(10u8)
-            let _ = std.sys.Stdio.write_out(out.view_of()) catch { _ => () }
+            print_info(w, tt, depth, score)
         }
 
-        if limits.soft_ms > 0u64 && !limits.infinite {
+        if limits.soft_nodes > 0u64 && w.nodes >= limits.soft_nodes { break }
+
+        if timed {
             let elapsed_ms = (std.perf.now_ns() - w.start_ns) / 1000000u64
-            let bm_nodes = w.root_nodes[move_from(best_move) * 64u64 + move_to(best_move)]
-            let bm_frac = if w.nodes > 0u64 { (bm_nodes * 100u64) / w.nodes } else { 50u64 }
             let scale: u64 = 100u64
             if depth >= 6i32 {
-                if bm_frac >= 85u64 && stable_iters >= 4u64 { scale = 50u64 }
-                else if bm_frac >= 72u64 && stable_iters >= 2u64 { scale = 75u64 }
-                else if bm_frac <= 40u64 { scale = 140u64 }
-                if score_drop >= 50i32 { scale = (scale * 165u64) / 100u64 }
-                else if score_drop >= 20i32 { scale = (scale * 130u64) / 100u64 }
-                if w.flags.use_volatility {
-                    if root_ev.volatility > 110i32 { scale = (scale * 125u64) / 100u64 }
-                    else if root_ev.volatility < 25i32 { scale = (scale * 80u64) / 100u64 }
-                }
+                // Spend by doubt: how much of the tree disagrees with the current move, how recently it changed, and
+                // whether the score is sliding.
+                let bm = w.root_nodes[move_from(best_move) * 64u64 + move_to(best_move)]
+                let frac = if w.nodes > 0u64 { (bm * 100u64) / w.nodes } else { 50u64 }
+                scale = 215u64 - std.num.min<u64>((frac * 160u64) / 100u64, 165u64)
+                scale = (scale * (128u64 - std.num.min<u64>(stable, 9u64) * 6u64)) / 100u64
+                scale = (scale * (100i32 + std.num.clamp<i32>(drop * 2i32, -12i32, 80i32)).to_u64()) / 100u64
             }
-            let eff_soft = (limits.soft_ms * scale) / 100u64
-            if elapsed_ms >= eff_soft {
+            if elapsed_ms >= (limits.soft_ms * scale) / 100u64 {
                 break
             }
         }

@@ -1,0 +1,407 @@
+namespace crimson
+
+// In-process self-play laboratory: two parameter sets of the same engine play paired games on every core, with no UCI
+// overhead. `duel` measures a difference; `spsa` (below) follows it.
+
+pub fn apply_params(mut prm: [i32; 74], spec: str) {
+    // "name=value,name=value"
+    if spec.is_empty() || spec == "-" { return }
+    let parts = spec.split(",")
+    for i in 0..parts.len() {
+        let kv = parts[i].split("=")
+        if kv.len() == 2u64 {
+            let neg = kv[1].starts_with("-")
+            let digits: view str = if neg { kv[1][1u64..kv[1].len()] } else { kv[1] }
+            let v = (std.num.parse_u64(digits) ?? 0u64).to_i32()
+            for k in 0..NP {
+                if PARAM_NAMES[k] == kv[0] { prm[k] = if neg { -v } else { v } }
+            }
+        }
+    }
+}
+
+// Plays one game. Returns 0 = Black wins, 1 = draw, 2 = White wins.
+@overflow(wrap)
+pub fn play_game(
+    mut white: SearchWorker,
+    mut black: SearchWorker,
+    tt_w: TranspositionTable,
+    tt_b: TranspositionTable,
+    start: Board,
+    lim: SearchLimits,
+    att: AttackTables,
+    z: Zobrist,
+    net_w: CrimsonNet,
+    net_b: CrimsonNet,
+    stop_flag: std.sync.Atomic<bool>,
+) -> u8 needs { std.sys.Stdio } {
+    let b = start.clone()
+    let ml = MoveList.new()
+    tt_w.clear()
+    tt_b.clear()
+    white.clear_heuristics()
+    black.clear_heuristics()
+    let win_n: i32 = 0i32
+    let loss_n: i32 = 0i32
+    let draw_n: i32 = 0i32
+    for ply in 0..400u64 {
+        gen_legal_moves(b, att, false, mut ml)
+        if ml.len == 0u64 {
+            return if !b.in_check(att) { 1u8 } else if b.side == WHITE { 0u8 } else { 2u8 }
+        }
+        if b.is_repetition_or_50() || b.is_insufficient_material() { return 1u8 }
+        let res = if b.side == WHITE {
+            tt_w.new_search()
+            search_position(mut white, mut b, lim, att, z, tt_w, net_w, stop_flag)
+        } else {
+            tt_b.new_search()
+            search_position(mut black, mut b, lim, att, z, tt_b, net_b, stop_flag)
+        }
+        let ws = if b.side == WHITE { res.score } else { -res.score }
+        win_n = if ws >= 700i32 { win_n + 1i32 } else { 0i32 }
+        loss_n = if ws <= -700i32 { loss_n + 1i32 } else { 0i32 }
+        draw_n = if ply >= 60u64 && ws <= 8i32 && ws >= -8i32 { draw_n + 1i32 } else { 0i32 }
+        if win_n >= 6i32 { return 2u8 }
+        if loss_n >= 6i32 { return 0u8 }
+        if draw_n >= 12i32 { return 1u8 }
+        let _ = b.do_move(res.best_move, z)
+    }
+    1u8
+}
+
+fn read_book(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    let data = std.sys.Fs.read(path) catch { _ => Vec.new<u8>() }
+    let buf = std.bytes.Bytes.with_capacity(data.len() + 1u64)
+    buf.push_bytes(data.view_of())
+    let txt = buf.to_str() ?? ""
+    let lines = txt.split("\n")
+    for i in 0..lines.len() {
+        let l = lines[i].trim()
+        if !l.is_empty() { out.push(l.clone()) }
+    }
+    out
+}
+
+// crimson duel <specA> <specB> <pairs> <nodes> <threads> <seed> <book> <netA> [netB]
+pub fn run_duel(
+    spec_a: str,
+    spec_b: str,
+    pairs: u64,
+    nodes: u64,
+    threads: u64,
+    seed: u64,
+    book_path: str,
+    net_a_path: str,
+    net_b_path: str,
+    att: AttackTables,
+    z: Zobrist,
+) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
+    let book = read_book(book_path)
+    let net_a = CrimsonNet.load(net_a_path)
+    let net_b = CrimsonNet.load(net_b_path)
+    let next = std.sync.Atomic.new<u64>(0u64)
+    let done = std.sync.Atomic.new<u64>(0u64)
+    // Pentanomial counts of A's points per pair: 0, 0.5, 1, 1.5, 2
+    let p0 = std.sync.Atomic.new<u64>(0u64)
+    let p1 = std.sync.Atomic.new<u64>(0u64)
+    let p2 = std.sync.Atomic.new<u64>(0u64)
+    let p3 = std.sync.Atomic.new<u64>(0u64)
+    let p4 = std.sync.Atomic.new<u64>(0u64)
+    let t0 = std.perf.now_ns()
+    let stop_flag = std.sync.Atomic.new<bool>(false)
+    let lim = SearchLimits.nodes(nodes)
+    let nb = book.len()
+
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+        for tid in 0..threads {
+            let t = fork {
+                let wa = SearchWorker.new(0u64, InsightFlags.all_on())
+                let wb = SearchWorker.new(0u64, InsightFlags.all_on())
+                apply_params(mut wa.prm, spec_a)
+                apply_params(mut wb.prm, spec_b)
+                let ta = TranspositionTable.new(8u64)
+                let tb = TranspositionTable.new(8u64)
+                let n: u64 = 0u64
+                while true {
+                    let k = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                    if k >= pairs { break }
+                    let rng = seed ^ (k + 1u64).wrapping_mul(0x9e3779b97f4a7c15u64)
+                    let start = Board.from_fen(book[splitmix64(mut rng) % nb], z)
+                    let g1 = play_game(mut wa, mut wb, ta, tb, start, lim, att, z, net_a, net_b, stop_flag)
+                    let g2 = play_game(mut wb, mut wa, tb, ta, start, lim, att, z, net_b, net_a, stop_flag)
+                    let pts = g1.to_u64() + (2u64 - g2.to_u64())
+                    if pts == 0u64 { let _ = p0.fetch_add(1u64, std.sync.Ordering.Relaxed) }
+                    else if pts == 1u64 { let _ = p1.fetch_add(1u64, std.sync.Ordering.Relaxed) }
+                    else if pts == 2u64 { let _ = p2.fetch_add(1u64, std.sync.Ordering.Relaxed) }
+                    else if pts == 3u64 { let _ = p3.fetch_add(1u64, std.sync.Ordering.Relaxed) }
+                    else { let _ = p4.fetch_add(1u64, std.sync.Ordering.Relaxed) }
+                    let d = done.fetch_add(1u64, std.sync.Ordering.Relaxed) + 1u64
+                    n += 1u64
+                    if (d % 100u64) == 0u64 || d == pairs {
+                        let a = p0.load(std.sync.Ordering.Relaxed).to_f64()
+                        let bb = p1.load(std.sync.Ordering.Relaxed).to_f64()
+                        let c = p2.load(std.sync.Ordering.Relaxed).to_f64()
+                        let dd = p3.load(std.sync.Ordering.Relaxed).to_f64()
+                        let e = p4.load(std.sync.Ordering.Relaxed).to_f64()
+                        let tot = a + bb + c + dd + e
+                        let mean = (0.25f64 * bb + 0.5f64 * c + 0.75f64 * dd + e) / tot
+                        let v = (a * mean * mean + bb * (mean - 0.25f64) * (mean - 0.25f64) + c * (mean - 0.5f64) * (mean - 0.5f64)
+                            + dd * (mean - 0.75f64) * (mean - 0.75f64) + e * (mean - 1.0f64) * (mean - 1.0f64)) / tot
+                        let se = std.f64.sqrt(v / tot)
+                        let mc = if mean < 0.001f64 { 0.001f64 } else if mean > 0.999f64 { 0.999f64 } else { mean }
+                        let elo = 400.0f64 * std.f64.ln(mc / (1.0f64 - mc)) / std.f64.ln(10.0f64)
+                        let err = 1.96f64 * se * 400.0f64 / (std.f64.ln(10.0f64) * mc * (1.0f64 - mc))
+                        let secs = (std.perf.now_ns() - t0) / 1000000000u64
+                        let ei = (elo * 10.0f64).to_i64()
+                        let er = (err * 10.0f64).to_i64()
+                        let msg = "duel games=${d * 2u64} elo_x10=$ei +/- $er  penta=[${a.to_u64()}, ${bb.to_u64()}, ${c.to_u64()}, ${dd.to_u64()}, ${e.to_u64()}] ${secs}s | $spec_a vs $spec_b\n"
+                        let _ = std.sys.Stdio.write_out(msg) catch { _ => () }
+                    }
+                }
+                n
+            }
+            tasks.push_linear(move t)
+        }
+        std.Vec.drain_with(move tasks) { move t =>
+            let _ = std.tasks.Task.join_ok(move t)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The mine: one self-play stream that feeds two learners.
+//   * Search tuning: every pair of games compares theta + delta with theta - delta (simultaneous perturbation), and the
+//     result nudges all parameters at once.
+//   * Network training: every position searched along the way is written out with its score and the game's result, and a
+//     random sample of the positions inside the search trees is written to a second file for the teacher to label.
+
+struct Tuner {
+    theta: Vec<f64>,
+    done: u64,
+    plus: u64,
+    even: u64,
+    minus: u64,
+}
+
+@overflow(wrap)
+fn mine_game(
+    mut white: SearchWorker,
+    mut black: SearchWorker,
+    tt_w: TranspositionTable,
+    tt_b: TranspositionTable,
+    start: Board,
+    start_ply: u64,
+    lim: SearchLimits,
+    att: AttackTables,
+    z: Zobrist,
+    net: CrimsonNet,
+    stop_flag: std.sync.Atomic<bool>,
+    mut pending: Vec<PendingSample>,
+) -> u8 needs { std.sys.Stdio } {
+    pending.clear()
+    let b = start.clone()
+    let ml = MoveList.new()
+    tt_w.clear()
+    tt_b.clear()
+    white.clear_heuristics()
+    black.clear_heuristics()
+    let win_n: i32 = 0i32
+    let loss_n: i32 = 0i32
+    let draw_n: i32 = 0i32
+    for ply in start_ply..360u64 {
+        gen_legal_moves(b, att, false, mut ml)
+        let in_chk = b.in_check(att)
+        if ml.len == 0u64 {
+            return if !in_chk { 1u8 } else if b.side == WHITE { 0u8 } else { 2u8 }
+        }
+        if b.is_repetition_or_50() || b.is_insufficient_material() { return 1u8 }
+        let res = if b.side == WHITE {
+            tt_w.new_search()
+            search_position(mut white, mut b, lim, att, z, tt_w, net, stop_flag)
+        } else {
+            tt_b.new_search()
+            search_position(mut black, mut b, lim, att, z, tt_b, net, stop_flag)
+        }
+        if res.score > -1400i32 && res.score < 1400i32 {
+            let quiet = !in_chk && !move_is_capture(res.best_move) && !move_is_promo(res.best_move)
+            pending.push(pack_sample(b, att, res.score, res.static_eval, res.best_move, quiet, in_chk, ply))
+        }
+        let ws = if b.side == WHITE { res.score } else { -res.score }
+        win_n = if ws >= 800i32 { win_n + 1i32 } else { 0i32 }
+        loss_n = if ws <= -800i32 { loss_n + 1i32 } else { 0i32 }
+        draw_n = if ply >= 70u64 && ws <= 8i32 && ws >= -8i32 { draw_n + 1i32 } else { 0i32 }
+        if win_n >= 5i32 { return 2u8 }
+        if loss_n >= 5i32 { return 0u8 }
+        if draw_n >= 12i32 { return 1u8 }
+        let _ = b.do_move(res.best_move, z)
+    }
+    1u8
+}
+
+// A fresh opening for every pair: a few random legal moves, rejected if one side is already lost.
+@overflow(wrap)
+fn random_opening(mut w: SearchWorker, tt: TranspositionTable, mut rng: u64, att: AttackTables, z: Zobrist, net: CrimsonNet, stop_flag: std.sync.Atomic<bool>, mut out_ply: u64) -> Board needs { std.sys.Stdio } {
+    let ml = MoveList.new()
+    while true {
+        let b = Board.from_fen(STARTPOS_FEN, z)
+        let plies = 5u64 + splitmix64(mut rng) % 6u64
+        let ok = true
+        for _ in 0..plies {
+            gen_legal_moves(b, att, false, mut ml)
+            if ml.len == 0u64 { ok = false; break }
+            let _ = b.do_move(ml.moves[splitmix64(mut rng) % ml.len], z)
+        }
+        if ok {
+            tt.clear()
+            w.clear_heuristics()
+            let r = search_position(mut w, mut b, SearchLimits.nodes(1500u64), att, z, tt, net, stop_flag)
+            if r.best_move != MOVE_NONE && r.score < 260i32 && r.score > -260i32 {
+                out_ply = plies
+                return b
+            }
+        }
+    }
+    Board.from_fen(STARTPOS_FEN, z)
+}
+
+// crimson mine <out> <pairs> <soft_nodes> <threads> <seed> <net> <leaf_gap> <tune 0|1> [startspec]
+pub fn run_mine(
+    out_path: str,
+    pairs: u64,
+    soft_nodes: u64,
+    threads: u64,
+    seed: u64,
+    net_path: str,
+    leaf_gap: u64,
+    tune: bool,
+    spec: str,
+    att: AttackTables,
+    z: Zobrist,
+) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
+    let net = CrimsonNet.load(net_path)
+    let start_prm: [i32; 74] = PARAM_DEF
+    apply_params(mut start_prm, spec)
+    let theta = Vec.filled<f64>(NP, 0.0f64)
+    for i in 0..NP { theta[i] = start_prm[i].to_f64() }
+    let tuner = std.sync.Mutex.new(Tuner { theta: move theta, done: 0u64, plus: 0u64, even: 0u64, minus: 0u64 })
+    let next = std.sync.Atomic.new<u64>(0u64)
+    let samples = std.sync.Atomic.new<u64>(0u64)
+    let leaves = std.sync.Atomic.new<u64>(0u64)
+    let stop_flag = std.sync.Atomic.new<bool>(false)
+    let t0 = std.perf.now_ns()
+    let lim = SearchLimits { max_depth: 64i32, max_nodes: soft_nodes * 8u64, soft_nodes, soft_ms: 0u64, hard_ms: 0u64, infinite: false, silent: true }
+    let nf = pairs.to_f64()
+
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<u64, std.sys.IoError>>()
+        for tid in 0..threads {
+            let t = fork {
+                let fd = std.sys.Fs.open("${out_path}.part${tid}", std.sys.OpenHow.Truncate)?
+                defer std.sys.Fs.close_quiet(move fd)
+                let lfd = std.sys.Fs.open("${out_path}.leaf${tid}", std.sys.OpenHow.Truncate)?
+                defer std.sys.Fs.close_quiet(move lfd)
+                let wa = SearchWorker.new(0u64, InsightFlags.all_on())
+                let wb = SearchWorker.new(0u64, InsightFlags.all_on())
+                wa.leaf_gap = leaf_gap
+                wb.leaf_gap = leaf_gap
+                wa.leaf_rng = seed ^ (tid * 2u64 + 1u64).wrapping_mul(0xa0761d6478bd642fu64)
+                wb.leaf_rng = seed ^ (tid * 2u64 + 2u64).wrapping_mul(0xa0761d6478bd642fu64)
+                let ta = TranspositionTable.new(4u64)
+                let tb = TranspositionTable.new(4u64)
+                let buf = std.bytes.Bytes.with_capacity(262144u64)
+                let pend = Vec.with_capacity<PendingSample>(360u64)
+                let base = Vec.filled<f64>(NP, 0.0f64)
+                let flips: [i32; 74] = [0i32; 74]
+                let n: u64 = 0u64
+                while true {
+                    let k = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                    if k >= pairs { break }
+                    let rng = seed ^ (k + 1u64).wrapping_mul(0x9e3779b97f4a7c15u64)
+                    tuner.with { mut t => for i in 0..NP { base[i] = t.theta[i] } }
+                    let ck = std.f64.pow(nf / (k + 1u64).to_f64(), 0.101f64)
+                    let ak = 0.002f64 * std.f64.pow((1.1f64 * nf) / (0.1f64 * nf + (k + 1u64).to_f64()), 0.602f64)
+                    for i in 0..NP {
+                        let r = splitmix64(mut rng)
+                        let st = if tune { PARAM_STEP[i] } else { 0i32 }
+                        flips[i] = if st == 0i32 { 0i32 } else if (r & 1u64) == 0u64 { 1i32 } else { -1i32 }
+                        let dv = ck * st.to_f64() * flips[i].to_f64()
+                        let u1 = ((r >> 8u64) & 0xffffu64).to_f64() / 65536.0f64
+                        let u2 = ((r >> 32u64) & 0xffffu64).to_f64() / 65536.0f64
+                        wa.prm[i] = std.num.clamp<i32>(std.f64.floor(base[i] + dv + u1).to_i32(), PARAM_LO[i], PARAM_HI[i])
+                        wb.prm[i] = std.num.clamp<i32>(std.f64.floor(base[i] - dv + u2).to_i32(), PARAM_LO[i], PARAM_HI[i])
+                    }
+                    let sply: u64 = 0u64
+                    let start = random_opening(mut wa, ta, mut rng, att, z, net, stop_flag, mut sply)
+                    let g1 = mine_game(mut wa, mut wb, ta, tb, start, sply, lim, att, z, net, stop_flag, mut pend)
+                    let cnt = pend.len()
+                    for i in 0..pend.len() { serialize_sample(pend[i], g1, mut buf) }
+                    let g2 = mine_game(mut wb, mut wa, tb, ta, start, sply, lim, att, z, net, stop_flag, mut pend)
+                    cnt += pend.len()
+                    for i in 0..pend.len() { serialize_sample(pend[i], g2, mut buf) }
+                    let r2 = g1.to_i32() + 2i32 - g2.to_i32() - 2i32
+                    let d = samples.fetch_add(cnt, std.sync.Ordering.Relaxed)
+                    tuner.with { mut t =>
+                        if tune {
+                            let g = r2.to_f64() * ak / ck
+                            for i in 0..NP {
+                                let nv = t.theta[i] + g * PARAM_STEP[i].to_f64() * flips[i].to_f64()
+                                t.theta[i] = std.num.clamp<f64>(nv, PARAM_LO[i].to_f64(), PARAM_HI[i].to_f64())
+                            }
+                        }
+                        t.done += 1u64
+                        if r2 > 0i32 { t.plus += 1u64 } else if r2 < 0i32 { t.minus += 1u64 } else { t.even += 1u64 }
+                    }
+                    n += 1u64
+                    if buf.len() >= 131072u64 {
+                        std.sys.Fs.write_all(fd, buf.view_of())?
+                        buf.clear()
+                    }
+                    if wa.leaf_buf.len() >= 131072u64 {
+                        let _ = leaves.fetch_add(wa.leaf_buf.len() / 52u64, std.sync.Ordering.Relaxed)
+                        std.sys.Fs.write_all(lfd, wa.leaf_buf.view_of())?
+                        wa.leaf_buf.clear()
+                    }
+                    if wb.leaf_buf.len() >= 131072u64 {
+                        let _ = leaves.fetch_add(wb.leaf_buf.len() / 52u64, std.sync.Ordering.Relaxed)
+                        std.sys.Fs.write_all(lfd, wb.leaf_buf.view_of())?
+                        wb.leaf_buf.clear()
+                    }
+                    if tid == 0u64 && (n % 20u64) == 0u64 {
+                        let out = std.bytes.Bytes.with_capacity(4096u64)
+                        let secs = (std.perf.now_ns() - t0) / 1000000000u64
+                        let sm = samples.load(std.sync.Ordering.Relaxed)
+                        let lv = leaves.load(std.sync.Ordering.Relaxed)
+                        tuner.with { mut t =>
+                            out.push_str("# pairs=${t.done}/$pairs samples=$sm leaves=$lv secs=$secs pos/s=${sm / (secs + 1u64)} +${t.plus} =${t.even} -${t.minus}\n")
+                            if tune {
+                                for i in 0..NP {
+                                    if PARAM_STEP[i] != 0i32 {
+                                        out.push_str("${PARAM_NAMES[i]} ")
+                                        out.push_i64(std.f64.round(t.theta[i]).to_i64())
+                                        out.push_byte(10u8)
+                                    }
+                                }
+                            }
+                        }
+                        let sfd = std.sys.Fs.open("${out_path}.theta", std.sys.OpenHow.Truncate)?
+                        defer std.sys.Fs.close_quiet(move sfd)
+                        std.sys.Fs.write_all(sfd, out.view_of())?
+                        let msg = "pairs=${k} samples=$sm leaves=$lv ${secs}s ${sm / (secs + 1u64)} pos/s\n"
+                        let _ = std.sys.Stdio.write_out(msg) catch { _ => () }
+                    }
+                }
+                if !buf.is_empty() { std.sys.Fs.write_all(fd, buf.view_of())? }
+                if !wa.leaf_buf.is_empty() { std.sys.Fs.write_all(lfd, wa.leaf_buf.view_of())? }
+                if !wb.leaf_buf.is_empty() { std.sys.Fs.write_all(lfd, wb.leaf_buf.view_of())? }
+                n
+            }
+            tasks.push_linear(move t)
+        }
+        std.Vec.drain_with(move tasks) { move t =>
+            let _ = std.tasks.Task.join(move t)
+        }
+    }
+    let _ = std.sync.Mutex.into_inner(move tuner)
+}

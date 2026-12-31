@@ -51,6 +51,7 @@ pub fn run_bench(depth: i32, net_path: str, att: AttackTables, z: Zobrist) needs
         let lim = SearchLimits {
             max_depth: depth,
             max_nodes: 0u64,
+            soft_nodes: 0u64,
             soft_ms: 0u64,
             hard_ms: 0u64,
             infinite: false,
@@ -122,6 +123,9 @@ pub fn run_uci(default_net_path: str, att: AttackTables, z: Zobrist) needs { std
             write_line("option name UseOnlineAdapt type check default true")
             write_line("option name UsePolicyHead type check default true")
             write_line("option name UseCrossBilinear type check default true")
+            for k in 0..NP {
+                write_line("option name ${PARAM_NAMES[k]} type string default ${PARAM_DEF[k]}")
+            }
             write_line("uciok")
         } else if cmd == "isready" {
             write_line("readyok")
@@ -145,6 +149,7 @@ pub fn run_uci(default_net_path: str, att: AttackTables, z: Zobrist) needs { std
                     val.push(tok)
                 }
             }
+            apply_params(mut worker.prm, "$name=$val")
             if name == "Hash" {
                 hash_mb = std.num.parse_u64(val) ?? 64u64
                 tt = TranspositionTable.new(hash_mb)
@@ -249,6 +254,7 @@ pub fn run_uci(default_net_path: str, att: AttackTables, z: Zobrist) needs { std
             let limits = SearchLimits {
                 max_depth,
                 max_nodes,
+                soft_nodes: 0u64,
                 soft_ms,
                 hard_ms,
                 infinite,
@@ -264,6 +270,7 @@ pub fn run_uci(default_net_path: str, att: AttackTables, z: Zobrist) needs { std
                 let helper_lim = SearchLimits {
                     max_depth,
                     max_nodes: 0u64,
+                    soft_nodes: 0u64,
                     soft_ms: 0u64,
                     hard_ms,
                     infinite: true,

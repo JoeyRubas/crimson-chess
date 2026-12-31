@@ -83,6 +83,14 @@ pub fn score_from_tt(score: i32, ply: i32) -> i32 {
     else { score }
 }
 
+// Portable prefetch: a relaxed atomic load is never optimised away, and an out-of-order core keeps working past it
+// while the cache line travels. The bucket is then already here when the child node probes it.
+@inline(always)
+@overflow(wrap)
+pub fn TranspositionTable.warm(tt: TranspositionTable, key: u64) {
+    let _ = tt.data[(key & tt.mask) * 8u64].load(std.sync.Ordering.Relaxed)
+}
+
 @inline(always)
 @overflow(wrap)
 pub fn TranspositionTable.probe(tt: TranspositionTable, key: u64, ply: i32) -> TTProbe {

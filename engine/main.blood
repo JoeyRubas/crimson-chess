@@ -11,6 +11,20 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
             run_bench(d, net_p, att, z)
             return
         }
+        if args.len() > 8u64 && args[0] == "duel" {
+            // crimson duel <specA> <specB> <pairs> <nodes> <threads> <seed> <book> <netA> [netB]
+            run_duel(args[1], args[2], std.num.parse_u64(args[3]) ?? 100u64, std.num.parse_u64(args[4]) ?? 10000u64,
+                std.num.parse_u64(args[5]) ?? 2u64, std.num.parse_u64(args[6]) ?? 1u64, args[7], args[8],
+                if args.len() > 9u64 { args[9] } else { args[8] }, att, z)
+            return
+        }
+        if args.len() > 8u64 && args[0] == "mine" {
+            // crimson mine <out> <pairs> <soft_nodes> <threads> <seed> <net> <leaf_gap> <tune 0|1> [startspec]
+            run_mine(args[1], std.num.parse_u64(args[2]) ?? 100u64, std.num.parse_u64(args[3]) ?? 3000u64,
+                std.num.parse_u64(args[4]) ?? 2u64, std.num.parse_u64(args[5]) ?? 1u64, args[6],
+                std.num.parse_u64(args[7]) ?? 0u64, args[8] == "1", if args.len() > 9u64 { args[9] } else { "-" }, att, z)
+            return
+        }
         if args.len() > 0u64 && args[0] == "perft" {
             let d = if args.len() > 1u64 { std.num.parse_u64(args[1]) ?? 5u64 } else { 5u64 }
             let b = Board.from_fen(STARTPOS_FEN, z)

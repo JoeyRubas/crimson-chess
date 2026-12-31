@@ -69,18 +69,26 @@ fn ep_is_legal(b: Board, from: u64, to: u64, att: AttackTables) -> bool {
     true
 }
 
+pub const GEN_ALL: u8 = 0u8
+pub const GEN_NOISY: u8 = 1u8   // captures and queen promotions
+pub const GEN_QUIET: u8 = 2u8   // the exact complement: quiet moves and underpromotions
+
 @inline(always)
-fn push_promos(mut ml: MoveList, from: u64, to: u64, is_cap: bool, captures_only: bool) {
+fn push_promos(mut ml: MoveList, from: u64, to: u64, is_cap: bool, mode: u8) {
     if is_cap {
-        ml.push(make_move(from, to, MF_PROMO_CAP_Q))
-        ml.push(make_move(from, to, MF_PROMO_CAP_N))
-        if !captures_only {
+        if mode != GEN_QUIET {
+            ml.push(make_move(from, to, MF_PROMO_CAP_Q))
+            ml.push(make_move(from, to, MF_PROMO_CAP_N))
+        }
+        if mode != GEN_NOISY {
             ml.push(make_move(from, to, MF_PROMO_CAP_R))
             ml.push(make_move(from, to, MF_PROMO_CAP_B))
         }
     } else {
-        ml.push(make_move(from, to, MF_PROMO_Q))
-        if !captures_only {
+        if mode != GEN_QUIET {
+            ml.push(make_move(from, to, MF_PROMO_Q))
+        }
+        if mode != GEN_NOISY {
             ml.push(make_move(from, to, MF_PROMO_N))
             ml.push(make_move(from, to, MF_PROMO_R))
             ml.push(make_move(from, to, MF_PROMO_B))
@@ -88,8 +96,12 @@ fn push_promos(mut ml: MoveList, from: u64, to: u64, is_cap: bool, captures_only
     }
 }
 
-@overflow(wrap)
 pub fn gen_legal_moves(b: Board, att: AttackTables, captures_only: bool, mut ml: MoveList) {
+    gen_moves(b, att, if captures_only { GEN_NOISY } else { GEN_ALL }, mut ml)
+}
+
+@overflow(wrap)
+pub fn gen_moves(b: Board, att: AttackTables, mode: u8, mut ml: MoveList) {
     ml.len = 0u64
     let us = b.side
     let them = us ^ 1u8
@@ -107,10 +119,8 @@ pub fn gen_legal_moves(b: Board, att: AttackTables, captures_only: bool, mut ml:
 
     // 1. King moves (always legal if destination not attacked with king removed)
     let occ_no_king = all_occ ^ (1u64 << ksq)
-    let king_targets = att.king[ksq] & (~us_occ)
-    if captures_only {
-        king_targets &= them_occ
-    }
+    let mode_dst = if mode == GEN_NOISY { them_occ } else if mode == GEN_QUIET { empty } else { ~us_occ }
+    let king_targets = att.king[ksq] & mode_dst
     let km = king_targets
     while km != 0u64 {
         let to = pop_lsb(mut km)
@@ -134,7 +144,7 @@ pub fn gen_legal_moves(b: Board, att: AttackTables, captures_only: bool, mut ml:
     }
 
     // 2. Castling (only when not in check and generating quiet moves)
-    if num_checkers == 0u64 && !captures_only {
+    if num_checkers == 0u64 && mode != GEN_NOISY {
         if us == WHITE {
             if (b.castling & CASTLE_WK) != 0u8 && (all_occ & 0x60u64) == 0u64 {
                 if !b.is_sq_attacked(BLACK, 5u64, att) && !b.is_sq_attacked(BLACK, 6u64, att) {
@@ -176,14 +186,14 @@ pub fn gen_legal_moves(b: Board, att: AttackTables, captures_only: bool, mut ml:
             while c != 0u64 {
                 let to = pop_lsb(mut c)
                 if r == 6u64 {
-                    push_promos(mut ml, from, to, true, captures_only)
-                } else {
+                    push_promos(mut ml, from, to, true, mode)
+                } else if mode != GEN_QUIET {
                     ml.push(make_move(from, to, MF_CAPTURE))
                 }
             }
 
             // En passant
-            if b.ep_sq != NO_SQ {
+            if b.ep_sq != NO_SQ && mode != GEN_QUIET {
                 let ep = b.ep_sq.to_u64()
                 if (att.pawn_attacks(WHITE, from) & (1u64 << ep)) != 0u64 {
                     if (num_checkers == 0u64 || (check_mask & (1u64 << ep)) != 0u64 || (checkers & (1u64 << (ep - 8u64))) != 0u64) {
@@ -199,9 +209,9 @@ pub fn gen_legal_moves(b: Board, att: AttackTables, captures_only: bool, mut ml:
             if (empty & (1u64 << push1)) != 0u64 {
                 if r == 6u64 {
                     if ((check_mask & pin_ray) & (1u64 << push1)) != 0u64 {
-                        push_promos(mut ml, from, push1, false, captures_only)
+                        push_promos(mut ml, from, push1, false, mode)
                     }
-                } else if !captures_only {
+                } else if mode != GEN_NOISY {
                     if ((check_mask & pin_ray) & (1u64 << push1)) != 0u64 {
                         ml.push(make_move(from, push1, MF_QUIET))
                     }
@@ -227,13 +237,13 @@ pub fn gen_legal_moves(b: Board, att: AttackTables, captures_only: bool, mut ml:
             while c != 0u64 {
                 let to = pop_lsb(mut c)
                 if r == 1u64 {
-                    push_promos(mut ml, from, to, true, captures_only)
-                } else {
+                    push_promos(mut ml, from, to, true, mode)
+                } else if mode != GEN_QUIET {
                     ml.push(make_move(from, to, MF_CAPTURE))
                 }
             }
 
-            if b.ep_sq != NO_SQ {
+            if b.ep_sq != NO_SQ && mode != GEN_QUIET {
                 let ep = b.ep_sq.to_u64()
                 if (att.pawn_attacks(BLACK, from) & (1u64 << ep)) != 0u64 {
                     if (num_checkers == 0u64 || (check_mask & (1u64 << ep)) != 0u64 || (checkers & (1u64 << (ep + 8u64))) != 0u64) {
@@ -248,9 +258,9 @@ pub fn gen_legal_moves(b: Board, att: AttackTables, captures_only: bool, mut ml:
             if (empty & (1u64 << push1)) != 0u64 {
                 if r == 1u64 {
                     if ((check_mask & pin_ray) & (1u64 << push1)) != 0u64 {
-                        push_promos(mut ml, from, push1, false, captures_only)
+                        push_promos(mut ml, from, push1, false, mode)
                     }
-                } else if !captures_only {
+                } else if mode != GEN_NOISY {
                     if ((check_mask & pin_ray) & (1u64 << push1)) != 0u64 {
                         ml.push(make_move(from, push1, MF_QUIET))
                     }
@@ -265,7 +275,7 @@ pub fn gen_legal_moves(b: Board, att: AttackTables, captures_only: bool, mut ml:
         }
     }
 
-    let valid_dst = (if captures_only { them_occ } else { ~us_occ }) & check_mask
+    let valid_dst = mode_dst & check_mask
 
     // 4. Knights (pinned knights can NEVER move)
     let knights = b.pieces[ubase + PT_KNIGHT.to_u64()] & (~pinned)
@@ -517,6 +527,11 @@ pub fn perft(mut b: Board, depth: u64, att: AttackTables, z: Zobrist) -> u64 {
     let ml = MoveList.new()
     gen_legal_moves(b, att, false, mut ml)
     if depth == 1u64 {
+        let half = MoveList.new()
+        gen_moves(b, att, GEN_NOISY, mut half)
+        let noisy_n = half.len
+        gen_moves(b, att, GEN_QUIET, mut half)
+        assert noisy_n + half.len == ml.len
         return ml.len
     }
     if depth == 0u64 {
